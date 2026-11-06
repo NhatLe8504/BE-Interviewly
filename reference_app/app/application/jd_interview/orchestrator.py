@@ -11,14 +11,17 @@ from ...domain.jd_interview import (
     InterviewBlueprint,
     InterviewScript,
     JDJobStatus,
+    JDScriptVariantV2,
     JDSourceType,
     JobAnalysis,
     NormalizedJD,
+    ScriptItem,
 )
 from ...infrastructure.persistence.models.jd_interview import (
     InterviewBlueprintRecord,
     InterviewScriptRecord,
     JDGenerationJob,
+    JDScriptVariantRecord,
     JobAnalysisRecord,
     NormalizedJDRecord,
 )
@@ -46,19 +49,23 @@ class JDWorkflowOrchestrator:
     def _persist_job_state(
         self,
         job_id: str,
-        status: JDJobStatus,
+        status: JDJobStatus | str,
         stage: str,
         progress_pct: int,
         error_code: str | None = None,
         error_message: str | None = None,
+        result: dict[str, Any] | None = None,
     ) -> None:
+        status_val = status.value if hasattr(status, "value") else str(status)
+
         # 1. Update fast queue cache
         self.queue_manager.update_job_progress(
             job_id=job_id,
-            status=status.value,
+            status=status_val,
             stage=stage,
             progress_pct=progress_pct,
             error=error_message,
+            result=result,
         )
 
         # 2. Update relational database
@@ -66,7 +73,7 @@ class JDWorkflowOrchestrator:
             with self.session_factory() as session:
                 record = session.get(JDGenerationJob, job_id)
                 if record:
-                    record.status = status.value
+                    record.status = status_val
                     record.stage = stage
                     record.progress_pct = progress_pct
                     record.error_code = error_code
@@ -130,10 +137,14 @@ class JDWorkflowOrchestrator:
             # ----------------------------------------------------
             # STAGE 3: JD ANALYSIS (Progress 45%)
             # ----------------------------------------------------
-            self._persist_job_state(job_id, JDJobStatus.ANALYZING, "Đang phân tích cấu trúc năng lực và kỹ năng từ JD...", 45)
+            self._persist_job_state(job_id, JDJobStatus.ANALYZING, "Đang phân tích cấu trúc năng lực và bằng chứng từ JD...", 45)
             analysis: JobAnalysis = await self.analyzer.analyze(normalized_jd)
 
-            # Persist Job Analysis
+            # Persist Job Analysis with full V2 fields
+            serialized_evidence = [
+                {"id": ev.id, "quote": ev.quote, "section": ev.section}
+                for ev in analysis.evidence
+            ]
             with self.session_factory() as session:
                 analysis_rec = JobAnalysisRecord(
                     job_id=job_id,
@@ -151,6 +162,14 @@ class JDWorkflowOrchestrator:
                     technical_signals=analysis.technical_signals,
                     behavioral_signals=analysis.behavioral_signals,
                     confidence_score=analysis.confidence_score,
+                    industry=analysis.industry,
+                    professional_domain=analysis.professional_domain,
+                    domain_confidence=analysis.domain_confidence,
+                    constraints=analysis.constraints,
+                    evidence=serialized_evidence,
+                    analysis_status=analysis.analysis_status,
+                    warnings=analysis.warnings,
+                    generation_source=analysis.generation_source,
                 )
                 session.add(analysis_rec)
                 session.commit()
@@ -158,7 +177,7 @@ class JDWorkflowOrchestrator:
             # ----------------------------------------------------
             # STAGE 4: BLUEPRINT PLANNING (Progress 65%)
             # ----------------------------------------------------
-            self._persist_job_state(job_id, JDJobStatus.PLANNING, "Đang lập Interview Blueprint & phân bổ phần thi...", 65)
+            self._persist_job_state(job_id, JDJobStatus.PLANNING, "Đang lập Interview Blueprint theo 3 chặng phỏng vấn...", 65)
             blueprint: InterviewBlueprint = InterviewPlannerService.build_blueprint(
                 analysis=analysis,
                 total_duration_minutes=duration_minutes,
@@ -191,81 +210,132 @@ class JDWorkflowOrchestrator:
                 session.commit()
 
             # ----------------------------------------------------
-            # STAGE 5: QUESTION GENERATION (Progress 85%)
+            # STAGE 5: QUESTION GENERATION & VARIANTS (Progress 85%)
             # ----------------------------------------------------
-            self._persist_job_state(job_id, JDJobStatus.GENERATING, "Đang sinh câu hỏi, gợi ý theo loại câu và câu hỏi đào sâu...", 85)
-            raw_items = await self.question_generator.generate_all_questions_parallel(
+            self._persist_job_state(job_id, JDJobStatus.GENERATING, "Đang sinh các biến thể bộ đề phỏng vấn...", 85)
+            variants: list[JDScriptVariantV2] = await self.question_generator.generate_script_variants(
+                job_id=job_id,
                 blueprint=blueprint,
                 analysis=analysis,
                 language=language,
+                num_variants=2,
             )
 
             # ----------------------------------------------------
             # STAGE 6: AGGREGATE & VALIDATE (Progress 95%)
             # ----------------------------------------------------
-            self._persist_job_state(job_id, JDJobStatus.VALIDATING, "Đang lọc trùng lặp và kiểm tra độ phủ kỹ năng...", 95)
-            script: InterviewScript = QuestionAggregator.aggregate_and_deduplicate(raw_items, blueprint)
-            passed, warnings = QualityGateValidator.validate_script(script, analysis)
+            self._persist_job_state(job_id, JDJobStatus.VALIDATING, "Đang kiểm định chất lượng bộ đề theo chuẩn fail-closed...", 95)
 
-            # Persist Final Script
-            serialized_items = [
-                {
-                    "order_index": item.order_index,
-                    "section_type": item.section_type,
-                    "competency_name": item.competency_name,
-                    "question_text": item.question_text,
-                    "rationale": item.rationale,
-                    "difficulty": item.difficulty,
-                    "expected_signals": item.expected_signals,
-                    "red_flags": item.red_flags,
-                    "sample_good_answer": item.sample_good_answer,
-                    "follow_up_probes": item.follow_up_probes,
-                }
-                for item in script.items
-            ]
+            # Select the best validated variant, or fallback to the first draft
+            selected_variant = next((v for v in variants if v.status == "validated"), variants[0] if variants else None)
 
+            all_warnings: list[str] = list(analysis.warnings or [])
+            if selected_variant:
+                all_warnings.extend(selected_variant.warnings or [])
+            all_warnings = list(dict.fromkeys(all_warnings))
+
+            # Persist all variants
             with self.session_factory() as session:
-                script_rec = InterviewScriptRecord(
-                    job_id=job_id,
-                    script_id=script.script_id,
-                    total_questions=script.total_questions,
-                    estimated_minutes=script.estimated_minutes,
-                    items=serialized_items,
-                )
-                session.add(script_rec)
+                for var in variants:
+                    var_rec = JDScriptVariantRecord(
+                        job_id=job_id,
+                        variant_id=var.variant_id,
+                        schema_version=var.schema_version,
+                        context_version=var.context_version,
+                        status=var.status,
+                        stage_pools=var.stage_pools,
+                        warnings=var.warnings,
+                        quality_score=var.quality_score,
+                    )
+                    session.add(var_rec)
+
+                # Persist flat script for legacy backward compatibility
+                if selected_variant:
+                    flat_items: list[dict[str, Any]] = []
+                    order_idx = 1
+                    for stage_key in ["warmup", "technical", "closing"]:
+                        stage_q_list = selected_variant.stage_pools.get(stage_key, [])
+                        for q in stage_q_list:
+                            item_copy = dict(q)
+                            item_copy["order_index"] = order_idx
+                            flat_items.append(item_copy)
+                            order_idx += 1
+
+                    script_rec = InterviewScriptRecord(
+                        job_id=job_id,
+                        script_id=f"script_{uuid.uuid4().hex[:12]}",
+                        total_questions=len(flat_items),
+                        estimated_minutes=blueprint.total_duration_minutes,
+                        items=flat_items,
+                    )
+                    session.add(script_rec)
+
                 session.commit()
 
             # ----------------------------------------------------
-            # STAGE 7: COMPLETED (Progress 100%)
+            # STAGE 7: DECISION (COMPLETED vs NEEDS_REVIEW)
             # ----------------------------------------------------
+            has_validated_variant = selected_variant and selected_variant.status == "validated"
+            is_ready = (analysis.analysis_status == "ready" and has_validated_variant)
+
+            final_status = JDJobStatus.COMPLETED.value if is_ready else "needs_review"
+            final_stage = "Kịch bản phỏng vấn đã sẵn sàng!" if is_ready else "Cần ứng viên xác nhận cấp độ hoặc vai trò phỏng vấn"
+
             result_payload = {
-                "script_id": script.script_id,
+                "script_id": script_rec.script_id if selected_variant else None,
                 "job_id": job_id,
                 "role": blueprint.target_role,
                 "seniority": blueprint.seniority,
+                "industry": analysis.industry,
+                "professional_domain": analysis.professional_domain,
                 "company_name": analysis.company_name or "",
                 "focus_areas": blueprint.competencies or [],
-                "total_questions": script.total_questions,
-                "estimated_minutes": script.estimated_minutes,
-                "questions": serialized_items,
-                "warnings": warnings,
+                "total_questions": len(flat_items) if selected_variant else 0,
+                "estimated_minutes": blueprint.total_duration_minutes,
+                "questions": flat_items if selected_variant else [],
+                "warnings": all_warnings,
+                "selected_variant_id": selected_variant.variant_id if selected_variant else None,
+                "variants": [
+                    {
+                        "variant_id": v.variant_id,
+                        "status": v.status,
+                        "quality_score": v.quality_score,
+                        "warnings": v.warnings,
+                        "stage_pools": v.stage_pools,
+                    }
+                    for v in variants
+                ],
+                "context": {
+                    "role_title": analysis.job_title,
+                    "seniority": analysis.seniority,
+                    "industry": analysis.industry,
+                    "professional_domain": analysis.professional_domain,
+                    "domain_confidence": analysis.domain_confidence,
+                    "responsibilities": analysis.responsibilities,
+                    "required_skills": analysis.required_skills,
+                    "evidence": serialized_evidence,
+                    "analysis_status": analysis.analysis_status,
+                    "warnings": analysis.warnings,
+                },
             }
 
             with self.session_factory() as session:
                 job_rec = session.get(JDGenerationJob, job_id)
                 if job_rec is None:
                     raise RuntimeError("JD job disappeared before completion")
-                job_rec.status = JDJobStatus.COMPLETED.value
-                job_rec.stage = "COMPLETED"
+                job_rec.status = final_status
+                job_rec.stage = final_stage
                 job_rec.progress_pct = 100
                 job_rec.request_payload = None
-                job_rec.notification_pending = True
+                job_rec.notification_pending = is_ready
+                job_rec.selected_variant_id = selected_variant.variant_id if selected_variant else None
+                job_rec.schema_version = 2
                 session.commit()
 
             self.queue_manager.update_job_progress(
                 job_id=job_id,
-                status=JDJobStatus.COMPLETED.value,
-                stage="Kịch bản phỏng vấn đã sẵn sàng!",
+                status=final_status,
+                stage=final_stage,
                 progress_pct=100,
                 result=result_payload,
             )

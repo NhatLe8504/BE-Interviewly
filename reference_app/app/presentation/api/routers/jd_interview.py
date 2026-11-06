@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import dataclasses
+
 import asyncio
 import base64
 import logging
@@ -13,11 +15,13 @@ from sqlalchemy.orm import Session
 from ....application.container import ServiceContainer
 from ....application.interview.commands import StartSessionCommand
 from ....domain.errors import DomainValidationError
-from ....domain.jd_interview import JDJobStatus, JDSourceType, NormalizedJD
+from ....domain.jd_interview import JDJobStatus, JDSourceType, NormalizedJD, JobAnalysis
 from ....infrastructure.persistence.models.jd_interview import (
     InterviewBlueprintRecord,
     InterviewScriptRecord,
     JDGenerationJob,
+    JDScriptVariantRecord,
+    JDSessionSnapshotRecord,
     JobAnalysisRecord,
     NormalizedJDRecord,
 )
@@ -25,6 +29,8 @@ from ..dependencies import get_container, get_current_user_id, get_optional_user
 from ..schemas.jd_interview import (
     JDJobStatusOut,
     JDJobSummaryOut,
+    JDReviewContextIn,
+    JDSelectVariantIn,
     JDStartSessionIn,
     JDTextSubmissionIn,
     JDUrlSubmissionIn,
@@ -76,6 +82,7 @@ def _init_job(session: Session, user_id: int, source_type: str, checksum: str, r
         progress_pct=5,
         request_payload=request_payload,
         is_public=is_public,
+        schema_version=2,
     )
     session.add(job)
     session.commit()
@@ -116,6 +123,8 @@ def schedule_jd_job(container: ServiceContainer, job_id: str) -> None:
                 for child in (job.script, job.blueprint, job.analysis, job.normalized_jd):
                     if child is not None:
                         session.delete(child)
+                for var in job.variants:
+                    session.delete(var)
                 job.status = JDJobStatus.PENDING.value
                 job.stage = "INITIALIZED"
                 job.progress_pct = 5
@@ -216,13 +225,9 @@ async def submit_jd_file(
 
 
 def _resolve_linked_job(session: Session, job: JDGenerationJob) -> tuple[Any | None, bool]:
-    """
-    Tìm JobPostingRecord liên kết từ JDGenerationJob.
-    Trả về (posting_record, is_custom_jd)
-    """
+    """Tìm JobPostingRecord liên kết từ JDGenerationJob."""
     from ....infrastructure.persistence.models.job_aggregator import JobPostingRecord, JobCompanyRecord
 
-    # 1. Check normalized_jd.original_url (e.g. job:xxx)
     if job.normalized_jd and job.normalized_jd.original_url:
         url = job.normalized_jd.original_url.strip()
         if url.startswith("job:"):
@@ -231,7 +236,6 @@ def _resolve_linked_job(session: Session, job: JDGenerationJob) -> tuple[Any | N
             if posting:
                 return posting, False
 
-    # 2. Check checksum match with job_postings
     if job.checksum:
         posting = (
             session.query(JobPostingRecord)
@@ -241,7 +245,6 @@ def _resolve_linked_job(session: Session, job: JDGenerationJob) -> tuple[Any | N
         if posting:
             return posting, False
 
-    # 3. Fallback: match by title and company if analysis exists
     if job.analysis and job.analysis.job_title and job.analysis.company_name:
         clean_comp = job.analysis.company_name.strip()
         if clean_comp:
@@ -328,6 +331,7 @@ def _format_job_summary(job: JDGenerationJob, session: Session | None = None) ->
         company_banner_url=company_banner_url,
         skills=skills,
         is_custom_jd=is_custom_jd,
+        schema_version=getattr(job, "schema_version", 1),
     )
 
 
@@ -337,7 +341,6 @@ def get_community_jd_jobs(
     offset: int = 0,
     session: Session = Depends(get_session),
 ) -> list[JDJobSummaryOut]:
-    """Lấy danh sách các bộ đề JD đã tạo thành công và được chia sẻ công khai bởi cộng đồng."""
     query = (
         session.query(JDGenerationJob)
         .filter(
@@ -428,7 +431,7 @@ def get_job_status(
 
     orchestrator = _get_or_create_orchestrator(container)
     queue_state = orchestrator.queue_manager.get_job_state(job_id)
-    if queue_state and job_record.status != JDJobStatus.COMPLETED.value:
+    if queue_state and job_record.status not in (JDJobStatus.COMPLETED.value, "needs_review", "FAILED"):
         res = queue_state.get("result")
         return JDJobStatusOut(
             job_id=job_id,
@@ -437,13 +440,30 @@ def get_job_status(
             progress_pct=queue_state.get("progress_pct", 0),
             result=res,
             error=queue_state.get("error"),
+            warnings=[],
         )
 
     result = None
-    if job_record.status == JDJobStatus.COMPLETED.value:
+    all_warnings: list[str] = []
+
+    if job_record.status in (JDJobStatus.COMPLETED.value, "needs_review"):
         script_rec = session.query(InterviewScriptRecord).filter_by(job_id=job_id).first()
         bp_rec = session.query(InterviewBlueprintRecord).filter_by(job_id=job_id).first()
-        if script_rec and bp_rec:
+        variant_recs = session.query(JDScriptVariantRecord).filter_by(job_id=job_id).all()
+
+        if job_record.analysis and job_record.analysis.warnings:
+            all_warnings.extend(job_record.analysis.warnings)
+
+        selected_variant = next(
+            (v for v in variant_recs if v.variant_id == job_record.selected_variant_id),
+            variant_recs[0] if variant_recs else None,
+        )
+        if selected_variant and selected_variant.warnings:
+            all_warnings.extend(selected_variant.warnings)
+
+        all_warnings = list(dict.fromkeys(all_warnings))
+
+        if script_rec or variant_recs:
             company_name = job_record.analysis.company_name if job_record.analysis else ""
             posting, is_custom_jd = _resolve_linked_job(session, job_record)
             origin_job_id = posting.job_id if posting else None
@@ -451,24 +471,50 @@ def get_job_status(
             company_banner_url = posting.company.banner_url if (posting and posting.company) else None
             if posting and posting.company and not company_name:
                 company_name = posting.company.company_name
-            skills = (posting.skills_required or posting.technologies) if posting else (bp_rec.competencies or [])
+            skills = (posting.skills_required or posting.technologies) if posting else ((bp_rec.competencies if bp_rec else []) or [])
 
             result = {
-                "script_id": script_rec.script_id,
+                "script_id": script_rec.script_id if script_rec else None,
                 "job_id": job_id,
-                "role": bp_rec.target_role,
-                "seniority": bp_rec.seniority,
+                "role": job_record.analysis.job_title if (job_record.analysis and job_record.analysis.job_title) else (bp_rec.target_role if bp_rec else ""),
+                "seniority": job_record.analysis.seniority if (job_record.analysis and job_record.analysis.seniority) else (bp_rec.seniority if bp_rec else ""),
+                "industry": job_record.analysis.industry if job_record.analysis else "",
+                "professional_domain": job_record.analysis.professional_domain if job_record.analysis else "",
                 "company_name": company_name or "",
                 "company_logo_url": company_logo_url,
                 "company_banner_url": company_banner_url,
                 "origin_job_id": origin_job_id,
                 "skills": skills,
                 "is_custom_jd": is_custom_jd,
-                "focus_areas": bp_rec.competencies or [],
-                "total_questions": script_rec.total_questions,
-                "estimated_minutes": script_rec.estimated_minutes,
-                "questions": script_rec.items,
-                "warnings": [],
+                "focus_areas": bp_rec.competencies if bp_rec else [],
+                "total_questions": script_rec.total_questions if script_rec else 0,
+                "estimated_minutes": script_rec.estimated_minutes if script_rec else 45,
+                "questions": script_rec.items if script_rec else [],
+                "warnings": all_warnings,
+                "selected_variant_id": job_record.selected_variant_id,
+                "schema_version": getattr(job_record, "schema_version", 1),
+                "variants": [
+                    {
+                        "variant_id": v.variant_id,
+                        "status": v.status,
+                        "quality_score": v.quality_score,
+                        "warnings": v.warnings or [],
+                        "stage_pools": v.stage_pools,
+                    }
+                    for v in variant_recs
+                ],
+                "context": {
+                    "role_title": job_record.analysis.job_title,
+                    "seniority": job_record.analysis.seniority,
+                    "industry": job_record.analysis.industry,
+                    "professional_domain": job_record.analysis.professional_domain,
+                    "domain_confidence": job_record.analysis.domain_confidence,
+                    "responsibilities": job_record.analysis.responsibilities,
+                    "required_skills": job_record.analysis.required_skills,
+                    "evidence": job_record.analysis.evidence or [],
+                    "analysis_status": job_record.analysis.analysis_status,
+                    "warnings": job_record.analysis.warnings or [],
+                } if job_record.analysis else None,
             }
 
     return JDJobStatusOut(
@@ -478,7 +524,225 @@ def get_job_status(
         progress_pct=job_record.progress_pct,
         result=result,
         error=job_record.error_message,
+        warnings=all_warnings,
+        can_edit=job_record.user_id == user_id,
     )
+
+
+@router.post("/jobs/{job_id}/review-context", response_model=JDJobStatusOut)
+async def review_and_update_jd_context(
+    job_id: str,
+    payload: JDReviewContextIn,
+    user_id: int = Depends(get_current_user_id),
+    session: Session = Depends(get_session),
+    container: ServiceContainer = Depends(get_container),
+) -> JDJobStatusOut:
+    job_record = session.get(JDGenerationJob, job_id)
+    if not job_record:
+        raise HTTPException(status_code=404, detail="Không tìm thấy tiến trình JD")
+
+    if job_record.user_id != user_id:
+        try:
+            user = container.auth_service.get_user(session, user_id)
+            if getattr(user, "role", None) != "admin":
+                raise HTTPException(status_code=403, detail="Forbidden: You do not own this JD interview job")
+        except HTTPException:
+            raise
+        except Exception:
+            raise HTTPException(status_code=403, detail="Forbidden: You do not own this JD interview job")
+
+    analysis_rec = job_record.analysis
+    if not analysis_rec:
+        raise HTTPException(status_code=400, detail="Chưa có dữ liệu phân tích JD để chỉnh sửa")
+
+    # Update context with user confirmed values
+    if payload.role_title:
+        analysis_rec.job_title = payload.role_title.strip()
+    if payload.seniority and payload.seniority != "unknown":
+        analysis_rec.seniority = payload.seniority.strip().lower()
+    if payload.industry:
+        analysis_rec.industry = payload.industry.strip()
+    if payload.professional_domain:
+        analysis_rec.professional_domain = payload.professional_domain.strip()
+    if payload.company:
+        analysis_rec.company_name = payload.company.strip()
+    if payload.responsibilities is not None:
+        analysis_rec.responsibilities = payload.responsibilities
+    if payload.required_skills is not None:
+        analysis_rec.required_skills = payload.required_skills
+
+    analysis_rec.analysis_status = "ready"
+    analysis_rec.warnings = []
+    session.commit()
+
+    # Re-plan blueprint & re-generate variants
+    from ....application.jd_interview.analyzer_service import InterviewPlannerService
+    from ....domain.jd_interview import JDEvidence
+
+    ev_list = [
+        JDEvidence(id=e.get("id", f"ev_{i}"), quote=e.get("quote", ""), section=e.get("section", ""))
+        for i, e in enumerate(analysis_rec.evidence or [])
+    ]
+    domain_analysis = JobAnalysis(
+        job_title=analysis_rec.job_title,
+        seniority=analysis_rec.seniority,
+        responsibilities=analysis_rec.responsibilities or [],
+        required_skills=analysis_rec.required_skills or [],
+        preferred_skills=analysis_rec.preferred_skills or [],
+        technologies=analysis_rec.technologies or [],
+        domain_knowledge=analysis_rec.domain_knowledge or [],
+        soft_skills=analysis_rec.soft_skills or [],
+        confidence_score=1.0,
+        company_name=analysis_rec.company_name,
+        industry=analysis_rec.industry or "Chuyên môn",
+        professional_domain=analysis_rec.professional_domain or analysis_rec.industry or "Chuyên môn",
+        domain_confidence=analysis_rec.domain_confidence,
+        constraints=analysis_rec.constraints or [],
+        evidence=ev_list,
+        analysis_status="ready",
+        generation_source="verified_fallback",
+    )
+
+    orchestrator = _get_or_create_orchestrator(container)
+    duration_minutes = 45
+    if job_record.blueprint:
+        duration_minutes = job_record.blueprint.total_duration_minutes
+
+    blueprint = InterviewPlannerService.build_blueprint(domain_analysis, total_duration_minutes=duration_minutes)
+
+    if job_record.blueprint:
+        job_record.blueprint.target_role = domain_analysis.job_title
+        job_record.blueprint.seniority = domain_analysis.seniority
+        job_record.blueprint.target_difficulty = blueprint.target_difficulty
+        job_record.blueprint.objectives = blueprint.objectives
+        job_record.blueprint.competencies = blueprint.competencies
+        job_record.blueprint.sections = [dataclasses.asdict(s) for s in blueprint.sections]
+    else:
+        new_bp_rec = InterviewBlueprintRecord(
+            job_id=job_id,
+            target_role=domain_analysis.job_title,
+            seniority=domain_analysis.seniority,
+            total_duration_minutes=blueprint.total_duration_minutes,
+            target_difficulty=blueprint.target_difficulty,
+            objectives=blueprint.objectives,
+            competencies=blueprint.competencies,
+            sections=[dataclasses.asdict(s) for s in blueprint.sections],
+        )
+        session.add(new_bp_rec)
+
+    # Generate fresh variants
+    variants = await orchestrator.question_generator.generate_script_variants(
+        job_id=job_id,
+        blueprint=blueprint,
+        analysis=domain_analysis,
+        language="vi",
+        num_variants=2,
+    )
+
+    # Delete old variants and scripts
+    session.query(JDScriptVariantRecord).filter_by(job_id=job_id).delete()
+    session.query(InterviewScriptRecord).filter_by(job_id=job_id).delete()
+
+    selected_variant = next((v for v in variants if v.status == "validated"), variants[0] if variants else None)
+
+    for var in variants:
+        var_rec = JDScriptVariantRecord(
+            job_id=job_id,
+            variant_id=var.variant_id,
+            schema_version=var.schema_version,
+            context_version=var.context_version,
+            status=var.status,
+            stage_pools=var.stage_pools,
+            warnings=var.warnings,
+            quality_score=var.quality_score,
+        )
+        session.add(var_rec)
+
+    if selected_variant:
+        flat_items: list[dict[str, Any]] = []
+        order_idx = 1
+        for stage_key in ["warmup", "technical", "closing"]:
+            stage_q_list = selected_variant.stage_pools.get(stage_key, [])
+            for q in stage_q_list:
+                item_copy = dict(q)
+                item_copy["order_index"] = order_idx
+                flat_items.append(item_copy)
+                order_idx += 1
+
+        script_rec = InterviewScriptRecord(
+            job_id=job_id,
+            script_id=f"script_{uuid.uuid4().hex[:12]}",
+            total_questions=len(flat_items),
+            estimated_minutes=blueprint.total_duration_minutes,
+            items=flat_items,
+        )
+        session.add(script_rec)
+
+    job_record.selected_variant_id = selected_variant.variant_id if selected_variant else None
+    job_record.status = JDJobStatus.COMPLETED.value if (selected_variant and selected_variant.status == "validated") else "needs_review"
+    job_record.stage = "Kịch bản phỏng vấn đã sẵn sàng!" if job_record.status == JDJobStatus.COMPLETED.value else "Cần kiểm tra lại"
+    session.commit()
+
+    return get_job_status(job_id, user_id=user_id, session=session, container=container)
+
+
+@router.post("/jobs/{job_id}/select-variant")
+def select_jd_variant(
+    job_id: str,
+    payload: JDSelectVariantIn,
+    user_id: int = Depends(get_current_user_id),
+    session: Session = Depends(get_session),
+    container: ServiceContainer = Depends(get_container),
+) -> dict[str, Any]:
+    job_record = session.get(JDGenerationJob, job_id)
+    if not job_record:
+        raise HTTPException(status_code=404, detail="Không tìm thấy tiến trình JD")
+
+    if job_record.user_id != user_id:
+        try:
+            user = container.auth_service.get_user(session, user_id)
+            if getattr(user, "role", None) != "admin":
+                raise HTTPException(status_code=403, detail="Forbidden: You do not own this JD interview job")
+        except HTTPException:
+            raise
+        except Exception:
+            raise HTTPException(status_code=403, detail="Forbidden: You do not own this JD interview job")
+
+    variant = session.query(JDScriptVariantRecord).filter_by(job_id=job_id, variant_id=payload.variant_id).first()
+    if not variant:
+        raise HTTPException(status_code=404, detail=f"Không tìm thấy biến thể {payload.variant_id}")
+    if variant.status != "validated":
+        raise HTTPException(status_code=400, detail=f"Biến thể '{payload.variant_id}' chưa đạt kiểm định chất lượng (trạng thái: {variant.status}). Không thể lựa chọn.")
+
+    job_record.selected_variant_id = variant.variant_id
+
+    # Update legacy flat script
+    flat_items: list[dict[str, Any]] = []
+    order_idx = 1
+    for stage_key in ["warmup", "technical", "closing"]:
+        stage_q_list = variant.stage_pools.get(stage_key, [])
+        for q in stage_q_list:
+            item_copy = dict(q)
+            item_copy["order_index"] = order_idx
+            flat_items.append(item_copy)
+            order_idx += 1
+
+    old_script = session.query(InterviewScriptRecord).filter_by(job_id=job_id).first()
+    if old_script:
+        old_script.items = flat_items
+        old_script.total_questions = len(flat_items)
+    else:
+        new_script = InterviewScriptRecord(
+            job_id=job_id,
+            script_id=f"script_{uuid.uuid4().hex[:12]}",
+            total_questions=len(flat_items),
+            estimated_minutes=45,
+            items=flat_items,
+        )
+        session.add(new_script)
+
+    session.commit()
+    return {"status": "ok", "selected_variant_id": variant.variant_id}
 
 
 @router.post("/jobs/{job_id}/start-session")
@@ -503,21 +767,77 @@ def start_interview_from_jd_job(
         except Exception:
             raise HTTPException(status_code=403, detail="Forbidden: You do not own this JD interview job")
 
+    # 1. Job lifecycle status check
+    if job_record.status in (JDJobStatus.FAILED.value, JDJobStatus.CANCELLED.value):
+        raise HTTPException(
+            status_code=400,
+            detail="Tiến trình phân tích JD không hợp lệ hoặc đã kết thúc thất bại."
+        )
     if job_record.status != JDJobStatus.COMPLETED.value:
-        raise HTTPException(status_code=400, detail="Kịch bản phỏng vấn chưa hoàn tất, vui lòng chờ trong giây lát")
+        raise HTTPException(
+            status_code=400,
+            detail="Kịch bản phỏng vấn chưa hoàn tất xử lý. Vui lòng đợi tiến trình hoàn thành."
+        )
 
-    script_rec = session.query(InterviewScriptRecord).filter_by(job_id=job_id).first()
+    # 2. Strict variant resolution & Quality Gate (Fail-closed)
+    chosen_variant: JDScriptVariantRecord | None = None
+    if payload.variant_id:
+        chosen_variant = session.query(JDScriptVariantRecord).filter_by(
+            job_id=job_id, variant_id=payload.variant_id
+        ).first()
+        if not chosen_variant:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Biến thể bộ đề '{payload.variant_id}' không tồn tại trong phiên này."
+            )
+        if chosen_variant.status != "validated":
+            raise HTTPException(
+                status_code=400,
+                detail=f"Biến thể bộ đề '{payload.variant_id}' chưa đạt kiểm định chất lượng (trạng thái: {chosen_variant.status}). Không thể bắt đầu phỏng vấn."
+            )
+    else:
+        # Check job_record.selected_variant_id if valid
+        if job_record.selected_variant_id:
+            cand = session.query(JDScriptVariantRecord).filter_by(
+                job_id=job_id, variant_id=job_record.selected_variant_id
+            ).first()
+            if cand and cand.status == "validated":
+                chosen_variant = cand
+
+        # Otherwise pick the latest validated variant
+        if not chosen_variant:
+            chosen_variant = (
+                session.query(JDScriptVariantRecord)
+                .filter_by(job_id=job_id, status="validated")
+                .order_by(JDScriptVariantRecord.context_version.desc(), JDScriptVariantRecord.id.desc())
+                .first()
+            )
+
+    if not chosen_variant or chosen_variant.status != "validated":
+        raise HTTPException(
+            status_code=400,
+            detail="Không có biến thể bộ đề nào đạt tiêu chuẩn kiểm định chất lượng để bắt đầu phỏng vấn."
+        )
+
+    if not chosen_variant.stage_pools or not isinstance(chosen_variant.stage_pools, dict):
+        raise HTTPException(
+            status_code=400,
+            detail="Biến thể bộ đề không có danh mục câu hỏi hợp lệ."
+        )
+
     bp_rec = session.query(InterviewBlueprintRecord).filter_by(job_id=job_id).first()
-    if not script_rec or not bp_rec or not script_rec.items:
-        raise HTTPException(status_code=400, detail="Dữ liệu kịch bản không hợp lệ")
+    script_rec = session.query(InterviewScriptRecord).filter_by(job_id=job_id).first()
 
     effective_user_id = user_id
+    from ....infrastructure.persistence.models.session import InterviewSession as OrmInterviewSession
+    from ....infrastructure.persistence.models.enums import ExperienceLevel, Language, SessionMode, SessionStatus
+    from ....infrastructure.persistence.models.session_plan import InterviewSessionConfig
 
-    from ....infrastructure.persistence.models.session import InterviewSession as OrmInterviewSession, InterviewTurn as OrmInterviewTurn
-    from ....infrastructure.persistence.models.enums import ExperienceLevel, Language, SessionMode, SessionStatus, TurnSpeaker
-
-    first_q_text = script_rec.items[0]["question_text"]
-    seniority_val = bp_rec.seniority if bp_rec.seniority in ("intern", "fresher", "junior", "mid", "senior") else "junior"
+    seniority_raw = (
+        job_record.analysis.seniority if (job_record.analysis and job_record.analysis.seniority != "unknown")
+        else (bp_rec.seniority if bp_rec and bp_rec.seniority != "unknown" else "junior")
+    )
+    seniority_val = seniority_raw if seniority_raw in ("intern", "fresher", "junior", "mid", "senior", "lead") else "junior"
 
     orm_session = OrmInterviewSession(
         candidate_id=effective_user_id,
@@ -533,27 +853,165 @@ def start_interview_from_jd_job(
     session.flush()
 
     job_record.session_id = orm_session.session_id
+
+    # 3. Apply stage_configs, question filtering, and turn budgets into snapshot
+    stage_cfg_map: dict[str, dict[str, Any]] = {}
+    if payload.stage_configs:
+        for cfg in payload.stage_configs:
+            if isinstance(cfg, dict) and cfg.get("stage_key"):
+                stage_cfg_map[str(cfg["stage_key"])] = cfg
+
+    # Determine ordered selected stages
+    if payload.selected_stages:
+        selected_stages = [s for s in payload.selected_stages if s in ("warmup", "technical", "closing")]
+    elif payload.stage_configs:
+        selected_stages = [str(cfg["stage_key"]) for cfg in payload.stage_configs if cfg.get("stage_key") in ("warmup", "technical", "closing")]
+    else:
+        selected_stages = ["warmup", "technical", "closing"]
+
+    if not selected_stages:
+        selected_stages = ["technical"]
+
+    import random
+    import secrets
+
+    selection_seed = secrets.randbits(63)
+    rng = random.Random(selection_seed)
+    planned_q_ids_by_stage: dict[str, list[str]] = {}
+    chosen_stage_items: list[dict[str, Any]] = []
+
+    for stage_key in selected_stages:
+        pool_for_stage: list[dict[str, Any]] = list(chosen_variant.stage_pools.get(stage_key, []))
+        cfg = stage_cfg_map.get(stage_key, {})
+
+        # Default budgets: warmup=2, technical=6, closing=1
+        default_max = 2 if stage_key == "warmup" else (6 if stage_key == "technical" else 1)
+        max_turns = int(cfg.get("max_turns") or default_max)
+        selected_q_ids = [x for x in (cfg.get("selected_question_ids") or []) if x is not None]
+
+        planned_questions: list[dict[str, Any]] = []
+        if selected_q_ids:
+            # Reject if manual question count exceeds max_turns budget
+            if len(selected_q_ids) > max_turns:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Số lượng câu hỏi đã chọn cho chặng '{stage_key}' ({len(selected_q_ids)} câu) vượt quá ngân sách số lượt tối đa ({max_turns} lượt). Vui lòng điều chỉnh lại cấu hình.",
+                )
+
+            # Strict question ID matching - NO silent fallback!
+            matched_questions: list[dict[str, Any]] = []
+            for sel_id in selected_q_ids:
+                sel_str = str(sel_id).strip()
+                matched_item = None
+                for idx, q in enumerate(pool_for_stage):
+                    q_id = str(q.get("id", "")).strip()
+                    q_order = str(q.get("order_index", "")).strip()
+                    stage_idx_str = f"{stage_key}_{idx+1}"
+                    jd_stage_idx_str = f"jd-{stage_key}-{idx+1}"
+                    one_based_idx_str = str(idx + 1)
+
+                    if sel_str in (q_id, q_order, stage_idx_str, jd_stage_idx_str, one_based_idx_str):
+                        matched_item = q
+                        break
+
+                if not matched_item:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"Câu hỏi mã '{sel_id}' đã chọn không tồn tại trong danh mục chặng '{stage_key}'. Vui lòng kiểm tra lại danh sách câu hỏi.",
+                    )
+                matched_questions.append(matched_item)
+
+            planned_questions = matched_questions
+            if cfg.get("source_mode") == "mixed":
+                selected_positions = {id(question) for question in matched_questions}
+                remaining = [question for question in pool_for_stage if id(question) not in selected_positions]
+                planned_questions.extend(rng.sample(remaining, min(max_turns - len(matched_questions), len(remaining))))
+        else:
+            planned_questions = rng.sample(pool_for_stage, min(max_turns, len(pool_for_stage)))
+
+        stage_planned_ids = []
+        for idx, q in enumerate(planned_questions):
+            q_id = str(q.get("id") or f"jd-{stage_key}-{idx+1}")
+            stage_planned_ids.append(q_id)
+            chosen_stage_items.append({
+                "id": q_id,
+                "stage": stage_key,
+                "type": q.get("subtype", "domain_knowledge"),
+                "question": q.get("question_text", ""),
+                "signals": q.get("expected_signals", ["Trả lời có cấu trúc và ví dụ cụ thể"]),
+                "evidence_ids": q.get("jd_evidence_ids", []),
+                "required": True,
+                "status": "not_asked",
+                "evidence": {},
+                "answers": [],
+                "probes": 0,
+            })
+        planned_q_ids_by_stage[stage_key] = stage_planned_ids
+
+        # Persist session stage configuration
+        session.add(InterviewSessionConfig(
+            session_id=orm_session.session_id,
+            stage_key=stage_key,
+            stage_order=selected_stages.index(stage_key) + 1,
+            source_mode=cfg.get("source_mode", "auto_random"),
+            min_turns=int(cfg.get("min_turns") or 1),
+            max_turns=max_turns,
+            selected_question_ids=cfg.get("selected_question_ids") or stage_planned_ids,
+            difficulty_filter=cfg.get("difficulty_filter"),
+        ))
+
+    first_q_text = chosen_stage_items[0]["question"] if chosen_stage_items else "Xin chào, bạn đã sẵn sàng bắt đầu chưa?"
+
+    role_title = (
+        job_record.analysis.job_title if job_record.analysis
+        else (bp_rec.target_role if bp_rec else "Software Engineer")
+    )
+    industry_domain = (
+        (job_record.analysis.professional_domain or job_record.analysis.industry) if job_record.analysis
+        else (bp_rec.industry if bp_rec and getattr(bp_rec, "industry", None) else "Chuyên môn")
+    )
+    company_name = job_record.analysis.company_name if job_record.analysis else ""
+
+    # Create immutable JDSessionSnapshotRecord
+    snapshot_rec = JDSessionSnapshotRecord(
+        session_id=orm_session.session_id,
+        job_id=job_id,
+        variant_id=chosen_variant.variant_id if chosen_variant else "legacy",
+        context_version=getattr(chosen_variant, "context_version", 1) if chosen_variant else 1,
+        role_title=role_title,
+        domain=industry_domain,
+        selection_seed=selection_seed,
+        seniority=seniority_val,
+        language="vi",
+        company=company_name or None,
+        selected_stages=selected_stages,
+        planned_question_ids_by_stage=planned_q_ids_by_stage,
+        stage_items=chosen_stage_items,
+    )
+    session.add(snapshot_rec)
     session.commit()
 
     posting, is_custom_jd = _resolve_linked_job(session, job_record)
     origin_job_id = posting.job_id if posting else None
     company_logo_url = posting.company.logo_url if (posting and posting.company) else None
-    company_name = job_record.analysis.company_name if job_record.analysis else ""
     if posting and posting.company and not company_name:
         company_name = posting.company.company_name
 
     return {
         "session_id": orm_session.session_id,
         "first_question": first_q_text,
-        "script_id": script_rec.script_id,
-        "role": bp_rec.target_role,
-        "seniority": bp_rec.seniority,
+        "script_id": script_rec.script_id if script_rec else None,
+        "variant_id": chosen_variant.variant_id if chosen_variant else None,
+        "role": role_title,
+        "seniority": seniority_val,
+        "industry": job_record.analysis.industry if job_record.analysis else industry_domain,
+        "professional_domain": industry_domain,
         "company_name": company_name or "",
         "company_logo_url": company_logo_url,
         "origin_job_id": origin_job_id,
         "is_custom_jd": is_custom_jd,
-        "focus_areas": bp_rec.competencies or [],
-        "total_questions": script_rec.total_questions,
-        "estimated_minutes": script_rec.estimated_minutes,
-        "all_questions": [item["question_text"] for item in script_rec.items],
+        "focus_areas": bp_rec.competencies if bp_rec else [],
+        "total_questions": len(chosen_stage_items),
+        "estimated_minutes": bp_rec.total_duration_minutes if bp_rec else 45,
+        "all_questions": [item["question"] for item in chosen_stage_items],
     }

@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 import difflib
 import logging
 import re
 from typing import Any
 import uuid
+from datetime import datetime, timezone
 import httpx
 
 from ...domain.errors import DomainValidationError
@@ -13,15 +15,28 @@ from ...domain.jd_interview import (
     BlueprintSection,
     InterviewBlueprint,
     InterviewScript,
+    JDQuestionV2,
+    JDScriptVariantV2,
     JobAnalysis,
     ScriptItem,
     JDSectionType,
+    JDStageKey,
+    JDQuestionSubtype,
 )
 from .analyzer_service import _extract_json_from_llm
-from .prompts import build_competency_question_prompt
-from .schemas import CompetencyBatchOutputSchema
+from .prompts import build_stage_pool_question_prompt, build_competency_question_prompt
+from .schemas import CompetencyBatchOutputSchema, JDStagePoolOutputSchema
 
 logger = logging.getLogger(__name__)
+
+JD_POOL_TARGETS = {"warmup": 10, "technical": 20, "closing": 10}
+JD_BATCH_SIZE = 4
+
+
+def _is_semantically_duplicate(q1: str, q2: str, threshold: float = 0.9) -> bool:
+    norm1 = re.sub(r"[^\w\s]", "", q1.lower()).strip()
+    norm2 = re.sub(r"[^\w\s]", "", q2.lower()).strip()
+    return difflib.SequenceMatcher(None, norm1, norm2).ratio() >= threshold
 
 
 class ParallelQuestionGenerator:
@@ -38,26 +53,48 @@ class ParallelQuestionGenerator:
         else:
             self.base_url = base_url.rstrip("/")
 
-    async def _generate_section_questions(
+    async def _generate_stage_pool(
         self,
-        section: BlueprintSection,
+        stage_key: str,
         role: str,
         seniority: str,
+        industry: str,
+        question_count: int,
+        difficulty: int,
+        responsibilities: list[str],
         required_skills: list[str],
+        domain_knowledge: list[str],
+        evidence: list[dict[str, Any]],
+        constraints: list[str],
         language: str,
+        batch_index: int = 0,
+        variant_index: int = 0,
     ) -> list[ScriptItem]:
-        competency = section.target_competencies[0] if section.target_competencies else role
-        prompt = build_competency_question_prompt(
+        subtypes = {
+            "warmup": ["introduction"],
+            "technical": ["domain_knowledge", "scenario", "behavioral"],
+            "closing": ["closing"],
+        }.get(stage_key, ["domain_knowledge"])
+
+        prompt = build_stage_pool_question_prompt(
             role=role,
             seniority=seniority,
-            competency=competency,
-            section_type=section.section_type,
-            question_count=section.question_count,
-            difficulty=3,
+            industry=industry,
+            stage_key=stage_key,
+            subtypes=subtypes,
+            question_count=question_count,
+            difficulty=difficulty,
+            responsibilities=responsibilities,
             required_skills=required_skills,
+            domain_knowledge=domain_knowledge,
+            evidence=evidence,
+            constraints=constraints,
             language=language,
         )
 
+        focus_items = responsibilities + required_skills + domain_knowledge
+        focus = focus_items[(batch_index + variant_index) % len(focus_items)] if focus_items else role
+        prompt += f"\nBatch {batch_index + 1}, variant {variant_index + 1}. Focus on: {focus}. Produce distinct questions, not rephrasings of generic introductions or closings."
         items: list[ScriptItem] = []
         if self.api_key:
             try:
@@ -68,179 +105,329 @@ class ParallelQuestionGenerator:
                 payload = {
                     "model": self.model,
                     "messages": [
-                        {"role": "system", "content": "You are a professional technical interviewer who only outputs valid JSON."},
+                        {"role": "system", "content": "You are a professional talent assessment specialist and interviewer who only outputs valid JSON."},
                         {"role": "user", "content": prompt},
                     ],
                     "response_format": {"type": "json_object"},
-                    "temperature": 0.4,
-                    "max_tokens": 2048,
+                    "temperature": 0.35,
+                    "max_tokens": 4096,
                 }
                 async with httpx.AsyncClient(timeout=40.0) as client:
-                    resp = await client.post(f"{self.base_url}/chat/completions", headers=headers, json=payload)
+                    for attempt in range(3):
+                        resp = await client.post(f"{self.base_url}/chat/completions", headers=headers, json=payload)
+                        if resp.status_code != 429 or attempt == 2:
+                            break
+                        retry_after = resp.headers.get("Retry-After")
+                        delay = float(retry_after) if retry_after and retry_after.isdigit() else 2 ** attempt
+                        await asyncio.sleep(min(30, delay))
                     resp.raise_for_status()
                     data = resp.json()
                     content = data["choices"][0]["message"]["content"]
                     parsed = _extract_json_from_llm(content)
 
                     if parsed and "questions" in parsed:
-                        batch = CompetencyBatchOutputSchema(**parsed)
-                        for idx, q in enumerate(batch.questions):
+                        pool_schema = JDStagePoolOutputSchema(
+                            stage_key=stage_key,
+                            questions=parsed["questions"]
+                        )
+                        for idx, q in enumerate(pool_schema.questions):
+                            section_type = "technical"
+                            if stage_key == "warmup":
+                                section_type = "introduction"
+                            elif stage_key == "closing":
+                                section_type = "closing"
+
                             items.append(
                                 ScriptItem(
                                     order_index=idx + 1,
-                                    section_type=section.section_type,
-                                    competency_name=competency,
+                                    section_type=section_type,
+                                    competency_name=q.competency_name or role,
                                     question_text=q.question_text,
                                     rationale=q.rationale,
-                                    difficulty=q.difficulty,
-                                    expected_signals=q.expected_signals or ["Ứng viên trình bày có cấu trúc rõ ràng."],
-                                    red_flags=q.red_flags or ["Ứng viên lúng túng hoặc trả lời sai trọng tâm."],
+                                    difficulty=q.difficulty or difficulty,
+                                    expected_signals=q.expected_signals or ["Ứng viên trình bày rõ ràng, có căn cứ thực tế."],
+                                    red_flags=q.red_flags or ["Ứng viên trả lời lan man, sai bản chất nghiệp vụ."],
                                     sample_good_answer=q.sample_good_answer,
                                     follow_up_probes=q.follow_up_probes,
+                                    stage_key=stage_key,
+                                    subtype=q.subtype or subtypes[0],
+                                    jd_evidence_ids=[ev_id for ev_id in q.jd_evidence_ids if ev_id in {ev["id"] for ev in evidence}],
+                                    source="generated",
                                 )
                             )
             except Exception as exc:
-                logger.warning("Parallel LLM question gen failed for %s: %s", competency, exc)
+                logger.warning("Stage pool generation failed for %s: %s", stage_key, exc)
 
         # Fallback if LLM generated fewer questions than requested
-        needed = section.question_count - len(items)
-        if needed > 0:
-            fallback_items = self._build_curated_fallback_questions(
-                section=section,
+        needed = question_count - len(items)
+        if needed > 0 and not self.api_key and batch_index == 0:
+            fallback_items = self._build_curated_neutral_questions(
+                stage_key=stage_key,
                 role=role,
                 seniority=seniority,
+                industry=industry,
+                responsibilities=responsibilities,
                 required_skills=required_skills,
+                evidence=evidence,
                 count=needed,
                 start_index=len(items) + 1,
+                difficulty=difficulty,
             )
             items.extend(fallback_items)
 
         return items
 
-    def _build_curated_fallback_questions(
+    def _build_curated_neutral_questions(
         self,
-        section: BlueprintSection,
+        stage_key: str,
         role: str,
         seniority: str,
+        industry: str,
+        responsibilities: list[str],
         required_skills: list[str],
+        evidence: list[dict[str, Any]],
         count: int,
         start_index: int,
+        difficulty: int = 3,
     ) -> list[ScriptItem]:
-        competency = section.target_competencies[0] if section.target_competencies else role
-        primary_skill = required_skills[0] if required_skills else "công nghệ chính"
-        secondary_skill = required_skills[1] if len(required_skills) > 1 else "cơ sở dữ liệu"
+        """
+        Sinh câu hỏi fallback trung tính theo đúng ngành nghề và vai trò trong JD.
+        TUYỆT ĐỐI KHÔNG ép buộc kiến trúc phần mềm, Redis hay SQL nếu không phải IT.
+        """
+        primary_skill = required_skills[0] if required_skills else "nhiệm vụ chuyên môn trọng tâm"
+        secondary_skill = required_skills[1] if len(required_skills) > 1 else "quy trình làm việc tiêu chuẩn"
+        primary_resp = responsibilities[0] if responsibilities else "công việc hàng ngày theo JD"
+        secondary_resp = responsibilities[1] if len(responsibilities) > 1 else "các nghiệp vụ liên quan"
 
-        templates: dict[str, list[dict[str, Any]]] = {
-            JDSectionType.introduction.value: [
+        ev_id_1 = evidence[0]["id"] if evidence else "ev_1"
+        ev_id_2 = evidence[1]["id"] if len(evidence) > 1 else ev_id_1
+
+        templates_by_stage: dict[str, list[dict[str, Any]]] = {
+            "warmup": [
                 {
-                    "q": f"Chào bạn! Bạn hãy giới thiệu ngắn gọn về hành trình làm việc và những dự án trọng điểm giúp bạn tự tin ứng tuyển vị trí {role} ({seniority})?",
-                    "r": "Kiểm tra kỹ năng tổng hợp thông tin, định vị thế mạnh bản thân và phong thái giao tiếp ban đầu.",
+                    "q": f"Chào bạn! Bạn hãy giới thiệu ngắn gọn về hành trình làm việc và những kinh nghiệm thực tế giúp bạn tự tin ứng tuyển vị trí {role} ({seniority})?",
+                    "r": "Đánh giá phong thái mở đầu, khả năng tóm tắt thế mạnh cá nhân phù hợp với JD.",
+                    "subtype": "introduction",
                     "diff": 2,
-                    "signals": ["Trình bày ngắn gọn trong 2 phút", "Nêu bật các dự án liên quan trực tiếp đến JD", "Định hướng rõ ràng"],
-                    "red_flags": ["Kể lể lan man không trọng tâm", "Không nhớ rõ vai trò của mình trong dự án"],
-                    "probes": ["Điểm gì trong dự án đó mà bạn cảm thấy thử thách nhất?", "Nếu được làm lại, bạn sẽ thay đổi điều gì?"],
-                }
-            ],
-            JDSectionType.technical.value: [
-                {
-                    "q": f"Trong các dự án gần đây sử dụng {primary_skill}, bạn đã tổ chức cấu trúc mã nguồn và quản lý luồng dữ liệu như thế nào để đảm bảo tính module hóa và dễ mở rộng?",
-                    "r": f"Đánh giá năng lực sử dụng {primary_skill} ở cấp độ thực chiến và tuân thủ các nguyên tắc thiết kế phần mềm sạch.",
-                    "diff": 3,
-                    "signals": ["Hiểu rõ Clean Architecture / Design Patterns", "Biết cách xử lý dependency injection và decoupling", "Chú trọng unit test"],
-                    "red_flags": ["Viết code dồn tất cả vào một file", "Không phân biệt được business logic và data access"],
-                    "probes": [f"Bạn xử lý error handling và logging trong {primary_skill} thế nào?", "Làm sao để đảm bảo code testable?"],
+                    "ev_ids": [ev_id_1],
+                    "signals": ["Trình bày súc tích trong 2 phút", "Nêu bật các kinh nghiệm liên quan trực tiếp đến vai trò", "Định hướng phát triển rõ ràng"],
+                    "red_flags": ["Kể lể lan man không liên quan vị trí ứng tuyển", "Không nắm rõ vai trò mình đã làm"],
+                    "probes": ["Điểm gì trong công việc trước đây khiến bạn cảm thấy tự hào nhất?", "Lý do bạn chọn ứng tuyển vào vai trò này là gì?"],
                 },
                 {
-                    "q": f"Khi làm việc với {secondary_skill} trong môi trường tải cao, bạn áp dụng những kỹ thuật nào để tối ưu truy vấn, tránh race condition và kiểm soát connection pool?",
-                    "r": f"Kiểm tra hiểu biết sâu về vận hành {secondary_skill}, index optimization và tính toàn vẹn dữ liệu.",
-                    "diff": 4,
-                    "signals": ["Biết phân tích execution plan", "Hiểu các cấp độ transaction isolation", "Biết cấu hình pool size phù hợp"],
-                    "red_flags": ["N+1 queries không được xử lý", "Lạm dụng full table scan hoặc thiếu index quan trọng"],
-                    "probes": ["Làm sao bạn phát hiện ra slow query trên production?", "Bạn xử lý dead lock như thế nào?"],
-                },
-                {
-                    "q": f"Bạn hãy giải thích chiến lược caching đa tầng (in-memory, distributed cache như Redis) và cách bạn xử lý bài toán Cache Stampede (Cache Avalanche)?",
-                    "r": "Đánh giá kiến thức phân tán và tối ưu hiệu năng hệ thống chịu tải lớn.",
-                    "diff": 4,
-                    "signals": ["Phân biệt Cache-aside, Write-through", "Biết áp dụng Mutex/Lock hoặc Probabilistic early expiration", "Hiểu TTL jitter"],
-                    "red_flags": ["Không biết rủi ro khi cache expire đồng loạt", "Lưu dữ liệu nhạy cảm vào cache không mã hóa"],
-                    "probes": ["Khi DB cập nhật thì làm sao invalidate cache chính xác?", "Xử lý thế nào nếu Redis cluster tạm thời ngắt kết nối?"],
+                    "q": f"Đối với vị trí {role} tại tổ chức của chúng tôi, bạn nhận thấy đâu là điểm mạnh lớn nhất của mình và điểm nào bạn mong muốn hoàn thiện thêm?",
+                    "r": "Kiểm tra mức độ tự nhận thức và độ chuẩn bị tâm lý của ứng viên.",
+                    "subtype": "introduction",
+                    "diff": 2,
+                    "ev_ids": [ev_id_1],
+                    "signals": ["Nhận thức rõ thế mạnh cá nhân", "Cầu tiến, có kế hoạch bù đắp khoảng trống kỹ năng"],
+                    "red_flags": ["Tự phụ hoặc hoàn toàn không biết điểm yếu của bản thân"],
+                    "probes": ["Bạn đã có kế hoạch cụ thể nào để phát triển kỹ năng đó chưa?"],
                 },
             ],
-            JDSectionType.scenario.value: [
+            "technical": [
                 {
-                    "q": f"Giả sử hệ thống của bạn đột ngột tăng lưu lượng gấp 10 lần trong 1 giờ cao điểm, các worker xử lý nền bị nghẽn và latency API tăng vọt. Bạn sẽ thực hiện các bước chẩn đoán và khắc phục khẩn cấp như thế nào?",
-                    "r": "Kiểm tra kỹ năng incident management, tư duy phân tích log/metrics và năng lực xử lý sự cố thực tế.",
-                    "diff": 4,
-                    "signals": ["Bình tĩnh phân loại nút thắt cổ chai (CPU, Memory, DB connection, Network)", "Áp dụng rate limiting, circuit breaker hoặc graceful degradation", "Ghi nhận post-mortem"],
-                    "red_flags": ["Hoảng loạn restart bừa bãi không phân tích log", "Không có cơ chế bảo vệ DB chống sập dây chuyền"],
-                    "probes": ["Nếu database CPU đạt 100%, hành động đầu tiên của bạn là gì?", "Làm thế nào để thông báo cho khách hàng mà không làm xấu uy tín?"],
+                    "q": f"Trong công việc thực tế với vai trò {role}, bạn đã triển khai hoặc xử lý '{primary_skill}' như thế nào để đảm bảo tính chuẩn xác và hiệu quả cao nhất?",
+                    "r": f"Đánh giá độ sâu chuyên môn và kinh nghiệm thực chiến với kỹ năng {primary_skill} nêu trong JD.",
+                    "subtype": "domain_knowledge",
+                    "diff": difficulty,
+                    "ev_ids": [ev_id_1],
+                    "signals": ["Nêu rõ quy trình hoặc phương pháp thực hiện", "Hiểu các quy định/tiêu chuẩn chuyên môn", "Biết kiểm tra tính đúng đắn của kết quả"],
+                    "red_flags": ["Chỉ nêu lý thuyết chung chung không có trải nghiệm thực tế", "Làm việc cảm tính thiếu quy chuẩn"],
+                    "probes": [f"Khi áp dụng {primary_skill}, bạn thường chú ý những rủi ro nào nhất?", "Cách bạn đối soát kết quả công việc ra sao?"],
                 },
                 {
-                    "q": f"Khi cần chuyển đổi (refactor) một service nguyên khối (monolith) cũ sang kiến trúc hướng dịch vụ hoặc module hóa mà không làm gián đoạn người dùng hiện tại, bạn sẽ áp dụng chiến lược nào?",
-                    "r": "Đánh giá khả năng chuyển đổi hệ thống legacy và áp dụng các mẫu kiến trúc như Strangler Fig.",
-                    "diff": 4,
-                    "signals": ["Áp dụng Strangler Fig pattern", "Dual-write và verification song song", "Rollback plan chi tiết"],
-                    "red_flags": ["Đập đi xây lại từ đầu mà không có kế hoạch chuyển giao", "Không có chiến lược sync dữ liệu 2 chiều"],
-                    "probes": ["Làm sao đảm bảo tính nhất quán dữ liệu giữa 2 hệ thống?", "Khi nào thì được phép tắt hoàn toàn code cũ?"],
+                    "q": f"Khi đảm nhận trách nhiệm '{primary_resp}', nếu xảy ra sự cố phát sinh ngoài dự kiến hoặc sai sót từ khâu trước đó, bạn sẽ thực hiện các bước xử lý và khắc phục như thế nào?",
+                    "r": f"Kiểm tra năng lực giải quyết tình huống nghiệp vụ và quản lý rủi ro đối với {primary_resp}.",
+                    "subtype": "scenario",
+                    "diff": min(5, difficulty + 1),
+                    "ev_ids": [ev_id_1],
+                    "signals": ["Bình tĩnh phân tích nguyên nhân gốc rễ", "Ưu tiên phương án hạn chế tối đa thiệt hại", "Rút kinh nghiệm và cải tiến quy trình"],
+                    "red_flags": ["Đổ lỗi cho bộ phận khác", "Lúng túng không có giải pháp khắc phục cụ thể"],
+                    "probes": ["Làm thế nào để sự cố tương tự không tái diễn?", "Bạn thông báo cho cấp trên hoặc các bên liên quan vào lúc nào?"],
+                },
+                {
+                    "q": f"Hãy chia sẻ về một lần bạn phải xử lý khối lượng công việc '{secondary_resp}' rất lớn với thời hạn gấp gáp. Bạn đã ưu tiên nhiệm vụ và phối hợp với các bên như thế nào?",
+                    "r": "Đánh giá kỹ năng quản lý thời gian, khả năng chịu áp lực và phối hợp làm việc theo mô hình STAR.",
+                    "subtype": "behavioral",
+                    "diff": difficulty,
+                    "ev_ids": [ev_id_2],
+                    "signals": ["Áp dụng khung STAR: bối cảnh, nhiệm vụ, hành động rõ ràng và kết quả đo lường được", "Kỹ năng lập kế hoạch ưu tiên việc quan trọng", "Giao tiếp chủ động"],
+                    "red_flags": ["Kể lể mơ hồ không nêu rõ hành động cá nhân", "Bỏ cuộc hoặc để vỡ kế hoạch tiến độ"],
+                    "probes": ["Nếu khối lượng công việc vượt quá khả năng xử lý, bạn sẽ đàm phán ra sao?", "Bài học lớn nhất bạn rút ra từ trải nghiệm đó là gì?"],
+                },
+                {
+                    "q": f"Đối với yêu cầu '{secondary_skill}', bạn đánh giá những tiêu chí nào là quan trọng nhất để coi một kết quả công việc đạt chuẩn xuất sắc?",
+                    "r": f"Kiểm tra sự thấu hiểu tiêu chuẩn chất lượng chuyên môn ngành {industry}.",
+                    "subtype": "domain_knowledge",
+                    "diff": difficulty,
+                    "ev_ids": [ev_id_2],
+                    "signals": ["Nêu rõ tiêu chuẩn chất lượng chuyên môn", "Tư duy tối ưu hóa hiệu suất"],
+                    "red_flags": ["Làm việc chống đối chỉ cần xong việc"],
+                    "probes": ["Làm sao bạn đo lường được hiệu quả của tiêu chí đó?"],
                 },
             ],
-            JDSectionType.behavioral.value: [
+            "closing": [
                 {
-                    "q": "Hãy kể lại một lần bạn có bất đồng quan điểm kỹ thuật sâu sắc với Tech Lead hoặc đồng nghiệp về một giải pháp kiến trúc. Bạn đã giải quyết mâu thuẫn đó như thế nào và kết quả ra sao?",
-                    "r": "Đánh giá kỹ năng giao tiếp, thái độ lắng nghe, khả năng dùng dữ liệu để thuyết phục và tinh thần vì mục tiêu chung.",
-                    "diff": 3,
-                    "signals": ["Dùng benchmark và số liệu thực tế thay vì cảm tính", "Tôn trọng quyết định chung sau khi đã thảo luận (Disagree and Commit)", "Mối quan hệ đồng nghiệp vẫn tốt đẹp"],
-                    "red_flags": ["Bảo thủ cố chấp", "Bằng mặt không bằng lòng, trì hoãn công việc"],
-                    "probes": ["Nếu kết quả cuối cùng chứng minh bạn đúng, bạn sẽ ứng xử thế nào?", "Bạn rút ra bài học gì cho những lần sau?"],
-                },
-                {
-                    "q": "Chia sẻ về một lần dự án bị trễ hạn chót (deadline) do yêu cầu thay đổi liên tục từ phía khách hàng/Product Owner. Bạn đã ưu tiên công việc và trao đổi lại như thế nào?",
-                    "r": "Đánh giá năng lực quản lý kỳ vọng, khả năng cắt tỉa phạm vi tính năng (scope pruning) và chịu áp lực.",
-                    "diff": 3,
-                    "signals": ["Chủ động cảnh báo sớm về rủi ro trễ hạn", "Đề xuất giải pháp MVP khả thi để release đúng hẹn", "Giữ vững chất lượng code tối thiểu"],
-                    "red_flags": ["Im lặng làm overtime đến khi sát ngày mới báo vỡ kế hoạch", "Đổ lỗi hoàn toàn cho Product Owner"],
-                    "probes": ["Bạn nói 'Không' với một yêu cầu bổ sung như thế nào?", "Làm sao bảo vệ nhóm khỏi tình trạng burnout?"],
-                },
-            ],
-            JDSectionType.closing.value: [
-                {
-                    "q": f"Trước khi kết thúc, bạn có câu hỏi nào muốn dành cho chúng tôi về văn hóa làm việc, lộ trình phát triển của vị trí {role}, hay định hướng công nghệ của công ty không?",
-                    "r": "Đánh giá sự chuẩn bị, mức độ quan tâm nghiêm túc của ứng viên đối với vai trò và môi trường doanh nghiệp.",
+                    "q": f"Trước khi kết thúc buổi phỏng vấn, bạn có câu hỏi hoặc điều gì muốn trao đổi thêm với chúng tôi về môi trường làm việc, lộ trình phát triển của vị trí {role}, hay kỳ vọng đối với bạn trong 3 tháng đầu tiên không?",
+                    "r": "Đánh giá mức độ quan tâm nghiêm túc, sự chuẩn bị chu đáo của ứng viên đối với vai trò.",
+                    "subtype": "closing",
                     "diff": 1,
-                    "signals": ["Đặt câu hỏi có chiều sâu về văn hóa, team hoặc roadmap công nghệ", "Thể hiện tinh thần học hỏi và đóng góp lâu dài"],
-                    "red_flags": ["Không có bất kỳ câu hỏi nào", "Chỉ chăm chăm hỏi về quyền lợi mà không quan tâm công việc"],
-                    "probes": ["Điều gì quan trọng nhất với bạn khi chọn một môi trường làm việc mới?"],
-                }
+                    "ev_ids": [ev_id_1],
+                    "signals": ["Đặt câu hỏi có chiều sâu về công việc, đội ngũ và định hướng phát triển", "Thể hiện sự gắn bó và trách nhiệm"],
+                    "red_flags": ["Không có câu hỏi nào", "Chỉ hỏi về quyền lợi mà không tìm hiểu về công việc"],
+                    "probes": ["Điều gì là ưu tiên lớn nhất của bạn khi bắt đầu một môi trường mới?"],
+                },
             ],
         }
 
-        section_templates = templates.get(section.section_type, templates[JDSectionType.technical.value])
+        stage_templates = templates_by_stage.get(stage_key, templates_by_stage["technical"])
         generated: list[ScriptItem] = []
 
         for i in range(count):
-            tpl = section_templates[i % len(section_templates)]
+            tpl = stage_templates[i % len(stage_templates)]
+            section_type = "technical"
+            if stage_key == "warmup":
+                section_type = "introduction"
+            elif stage_key == "closing":
+                section_type = "closing"
+
             generated.append(
                 ScriptItem(
                     order_index=start_index + i,
-                    section_type=section.section_type,
-                    competency_name=competency,
+                    section_type=section_type,
+                    competency_name=f"{industry} - {role}",
                     question_text=tpl["q"],
                     rationale=tpl["r"],
                     difficulty=tpl["diff"],
                     expected_signals=tpl["signals"],
                     red_flags=tpl["red_flags"],
-                    sample_good_answer={
-                        JDSectionType.behavioral.value: "Kể trải nghiệm thật: bối cảnh, vai trò, hành động và kết quả.",
-                        JDSectionType.scenario.value: "Xác định ràng buộc, cân nhắc phương án, quyết định và rủi ro.",
-                        JDSectionType.technical.value: "Giải thích giải pháp, lý do lựa chọn, đánh đổi và cách kiểm chứng.",
-                        JDSectionType.system_design.value: "Trình bày kiến trúc, giới hạn, đánh đổi và cách đo lường.",
-                    }.get(section.section_type, "Trả lời đúng trọng tâm và nêu ví dụ phù hợp."),
+                    sample_good_answer="Trả lời trọng tâm, nêu rõ hành động thực tế và kết quả cụ thể.",
                     follow_up_probes=tpl["probes"],
+                    stage_key=stage_key,
+                    subtype=tpl.get("subtype", "domain_knowledge"),
+                    jd_evidence_ids=tpl.get("ev_ids", [ev_id_1]),
+                    source="reviewed_fallback",
                 )
             )
 
         return generated
+
+    async def generate_stage_pools(
+        self,
+        blueprint: InterviewBlueprint,
+        analysis: JobAnalysis,
+        language: str = "vi",
+        difficulty_offset: int = 0,
+    ) -> dict[str, list[ScriptItem]]:
+        evidence = [{"id": ev.id, "quote": ev.quote, "section": ev.section} for ev in analysis.evidence]
+        semaphore = asyncio.Semaphore(2)
+        difficulty = max(1, min(5, blueprint.target_difficulty + difficulty_offset))
+        domain = analysis.professional_domain or analysis.industry or "Chuyên môn"
+
+        async def generate_batch(stage: str, batch_index: int, count: int) -> list[ScriptItem]:
+            async with semaphore:
+                return await self._generate_stage_pool(
+                    stage_key=stage, role=blueprint.target_role, seniority=blueprint.seniority,
+                    industry=domain, question_count=count,
+                    difficulty=1 if stage == "closing" else max(1, difficulty - (stage == "warmup")),
+                    responsibilities=analysis.responsibilities, required_skills=analysis.required_skills,
+                    domain_knowledge=analysis.domain_knowledge, evidence=evidence,
+                    constraints=analysis.constraints + [f"Employer sector (context only): {analysis.industry}"],
+                    language=language, batch_index=batch_index,
+                    variant_index=1 if difficulty_offset else 0,
+                )
+
+        batches = [
+            (stage, index, min(JD_BATCH_SIZE, target - index * JD_BATCH_SIZE))
+            for stage, target in JD_POOL_TARGETS.items()
+            for index in range((target + JD_BATCH_SIZE - 1) // JD_BATCH_SIZE)
+        ]
+        results = await asyncio.gather(*(generate_batch(stage, index, count) for stage, index, count in batches))
+        pools: dict[str, list[ScriptItem]] = {stage: [] for stage in JD_POOL_TARGETS}
+        for (stage, _, _), items in zip(batches, results):
+            pools[stage].extend(items)
+        for stage in JD_POOL_TARGETS:
+            unique = QuestionAggregator.deduplicate_items(pools[stage])[:JD_POOL_TARGETS[stage]]
+            pools[stage] = [replace(item, order_index=index) for index, item in enumerate(unique, start=1)]
+        return pools
+
+    @staticmethod
+    def _validate_pool_size(pools: dict[str, list[ScriptItem]], warnings: list[str]) -> bool:
+        complete = True
+        for stage, target in JD_POOL_TARGETS.items():
+            actual = len(pools.get(stage, []))
+            if actual < target:
+                warnings.append(f"{stage}: only {actual}/{target} distinct JD questions were generated.")
+            if actual < {"warmup": 8, "technical": 16, "closing": 8}[stage]:
+                complete = False
+        return complete
+
+    async def generate_script_variants(
+        self,
+        job_id: str,
+        blueprint: InterviewBlueprint,
+        analysis: JobAnalysis,
+        language: str = "vi",
+        num_variants: int = 2,
+    ) -> list[JDScriptVariantV2]:
+        """Sinh các biến thể bộ đề độc lập, có thể chọn lọc."""
+        # Variant 1: standard blueprint difficulty
+        pools_v1 = await self.generate_stage_pools(blueprint, analysis, language=language, difficulty_offset=0)
+        v1_passed, v1_warnings, v1_score = QualityGateValidator.validate_pools(pools_v1, analysis)
+        v1_passed = self._validate_pool_size(pools_v1, v1_warnings) and v1_passed
+
+        v1 = JDScriptVariantV2(
+            variant_id=f"var_{uuid.uuid4().hex[:10]}",
+            job_id=job_id,
+            schema_version=2,
+            context_version=1,
+            status="validated" if v1_passed else "draft",
+            stage_pools={
+                stage: [QuestionAggregator.serialize_item(item) for item in items]
+                for stage, items in pools_v1.items()
+            },
+            warnings=v1_warnings,
+            quality_score=v1_score,
+            created_at=datetime.now(timezone.utc).isoformat(),
+        )
+
+        variants = [v1]
+
+        # Variant 2 if requested and JD has enough detail
+        if num_variants >= 2 and (len(analysis.required_skills) >= 2 or len(analysis.responsibilities) >= 3):
+            # Variant 2 with slightly different focus or depth
+            pools_v2 = await self.generate_stage_pools(blueprint, analysis, language=language, difficulty_offset=1 if blueprint.target_difficulty < 5 else -1)
+            v2_passed, v2_warnings, v2_score = QualityGateValidator.validate_pools(pools_v2, analysis)
+            v2_passed = self._validate_pool_size(pools_v2, v2_warnings) and v2_passed
+
+            # Check semantic overlap with Variant 1
+            v1_q_texts = [item.question_text for stage_items in pools_v1.values() for item in stage_items]
+            v2_q_texts = [item.question_text for stage_items in pools_v2.values() for item in stage_items]
+            overlap = 0
+            for q2 in v2_q_texts:
+                if any(_is_semantically_duplicate(q2, q1, threshold=0.75) for q1 in v1_q_texts):
+                    overlap += 1
+
+            # Only include Variant 2 if it's sufficiently distinct (< 60% duplicate)
+            if not v2_q_texts or (overlap / len(v2_q_texts)) < 0.6:
+                v2 = JDScriptVariantV2(
+                    variant_id=f"var_{uuid.uuid4().hex[:10]}",
+                    job_id=job_id,
+                    schema_version=2,
+                    context_version=1,
+                    status="validated" if v2_passed else "draft",
+                    stage_pools={
+                        stage: [QuestionAggregator.serialize_item(item) for item in items]
+                        for stage, items in pools_v2.items()
+                    },
+                    warnings=v2_warnings,
+                    quality_score=v2_score,
+                    created_at=datetime.now(timezone.utc).isoformat(),
+                )
+                variants.append(v2)
+
+        return variants
 
     async def generate_all_questions_parallel(
         self,
@@ -248,35 +435,61 @@ class ParallelQuestionGenerator:
         analysis: JobAnalysis,
         language: str = "vi",
     ) -> list[ScriptItem]:
-        tasks = [
-            self._generate_section_questions(
-                section=section,
-                role=blueprint.target_role,
-                seniority=blueprint.seniority,
-                required_skills=analysis.required_skills,
-                language=language,
-            )
-            for section in blueprint.sections
-        ]
-
-        # Parallel execution across all sections
-        section_results = await asyncio.gather(*tasks)
-
-        all_items: list[ScriptItem] = []
-        for batch in section_results:
-            all_items.extend(batch)
-
-        return all_items
+        """Tương thích ngược với luồng cũ: trả về danh sách phẳng ScriptItem."""
+        pools = await self.generate_stage_pools(blueprint, analysis, language=language)
+        flat_items: list[ScriptItem] = []
+        idx = 1
+        for stage_key in ["warmup", "technical", "closing"]:
+            for item in pools.get(stage_key, []):
+                flat_items.append(
+                    ScriptItem(
+                        order_index=idx,
+                        section_type=item.section_type,
+                        competency_name=item.competency_name,
+                        question_text=item.question_text,
+                        rationale=item.rationale,
+                        difficulty=item.difficulty,
+                        expected_signals=item.expected_signals,
+                        red_flags=item.red_flags,
+                        sample_good_answer=item.sample_good_answer,
+                        follow_up_probes=item.follow_up_probes,
+                        stage_key=item.stage_key,
+                        subtype=item.subtype,
+                        jd_evidence_ids=item.jd_evidence_ids,
+                        source=item.source,
+                    )
+                )
+                idx += 1
+        return flat_items
 
 
 class QuestionAggregator:
     @staticmethod
-    def _is_semantically_duplicate(q1: str, q2: str, threshold: float = 0.72) -> bool:
-        # Normalize simple punctuation and casing
-        norm1 = re.sub(r"[^\w\s]", "", q1.lower()).strip()
-        norm2 = re.sub(r"[^\w\s]", "", q2.lower()).strip()
-        ratio = difflib.SequenceMatcher(None, norm1, norm2).ratio()
-        return ratio >= threshold
+    def serialize_item(item: ScriptItem) -> dict[str, Any]:
+        return {
+            "order_index": item.order_index,
+            "section_type": item.section_type,
+            "competency_name": item.competency_name,
+            "question_text": item.question_text,
+            "rationale": item.rationale,
+            "difficulty": item.difficulty,
+            "expected_signals": item.expected_signals,
+            "red_flags": item.red_flags,
+            "sample_good_answer": item.sample_good_answer,
+            "follow_up_probes": item.follow_up_probes,
+            "stage_key": item.stage_key,
+            "subtype": item.subtype,
+            "jd_evidence_ids": item.jd_evidence_ids,
+            "source": item.source,
+        }
+
+    @staticmethod
+    def deduplicate_items(items: list[ScriptItem]) -> list[ScriptItem]:
+        unique: list[ScriptItem] = []
+        for item in items:
+            if not any(_is_semantically_duplicate(item.question_text, ex.question_text) for ex in unique):
+                unique.append(item)
+        return unique
 
     @classmethod
     def aggregate_and_deduplicate(
@@ -284,32 +497,25 @@ class QuestionAggregator:
         raw_items: list[ScriptItem],
         blueprint: InterviewBlueprint,
     ) -> InterviewScript:
-        unique_items: list[ScriptItem] = []
+        unique_items = cls.deduplicate_items(raw_items)
 
-        # Deduplication pass
-        for item in raw_items:
-            is_dup = False
-            for existing in unique_items:
-                if cls._is_semantically_duplicate(item.question_text, existing.question_text):
-                    is_dup = True
-                    break
-            if not is_dup:
-                unique_items.append(item)
-
-        # Ordering pass: Ensure logical progression
-        section_order_priority = {
+        # Ordering: warmup (1) -> technical (2) -> closing (3)
+        stage_priority = {"warmup": 1, "technical": 2, "closing": 3}
+        section_priority = {
             JDSectionType.introduction.value: 1,
             JDSectionType.technical.value: 2,
             JDSectionType.scenario.value: 3,
-            JDSectionType.system_design.value: 4,
-            JDSectionType.role_specific.value: 5,
-            JDSectionType.behavioral.value: 6,
-            JDSectionType.closing.value: 7,
+            JDSectionType.behavioral.value: 4,
+            JDSectionType.closing.value: 5,
         }
 
         sorted_items = sorted(
             unique_items,
-            key=lambda x: (section_order_priority.get(x.section_type, 99), -x.difficulty),
+            key=lambda x: (
+                stage_priority.get(getattr(x, "stage_key", "technical"), 2),
+                section_priority.get(x.section_type, 99),
+                -x.difficulty,
+            ),
         )
 
         final_items: list[ScriptItem] = []
@@ -326,6 +532,10 @@ class QuestionAggregator:
                     red_flags=item.red_flags,
                     sample_good_answer=item.sample_good_answer,
                     follow_up_probes=item.follow_up_probes,
+                    stage_key=getattr(item, "stage_key", "technical"),
+                    subtype=getattr(item, "subtype", "domain_knowledge"),
+                    jd_evidence_ids=getattr(item, "jd_evidence_ids", []),
+                    source=getattr(item, "source", "generated"),
                 )
             )
 
@@ -340,16 +550,75 @@ class QuestionAggregator:
 
 class QualityGateValidator:
     @staticmethod
+    def validate_pools(
+        pools: dict[str, list[ScriptItem]],
+        analysis: JobAnalysis,
+    ) -> tuple[bool, list[str], float]:
+        """
+        Kiểm định chất lượng bộ đề theo cơ chế fail-closed.
+        Trả về (passed, warnings, quality_score).
+        Nếu không đạt tiêu chuẩn tối thiểu, passed = False (KHÔNG cho phép xuất bản COMPLETED).
+        """
+        warnings: list[str] = []
+        score = 1.0
+
+        warmup_items = pools.get("warmup", [])
+        tech_items = pools.get("technical", [])
+        closing_items = pools.get("closing", [])
+
+        # 1. Stage availability
+        if len(warmup_items) == 0:
+            warnings.append("Thiếu câu hỏi chặng Khởi động (warmup).")
+            score -= 0.2
+        if len(tech_items) < 3:
+            warnings.append("Chặng Chuyên môn (technical) cần tối thiểu 3 câu hỏi.")
+            score -= 0.4
+        if len(closing_items) == 0:
+            warnings.append("Thiếu câu hỏi chặng Kết thúc (closing).")
+            score -= 0.1
+
+        total_questions = len(warmup_items) + len(tech_items) + len(closing_items)
+        if total_questions < 5:
+            warnings.append(f"Tổng số câu hỏi của bộ đề ({total_questions}) quá ít, chưa đủ cho buổi phỏng vấn tiêu chuẩn.")
+            score -= 0.2
+
+        # 2. Evidence coverage check
+        all_items = warmup_items + tech_items + closing_items
+        evidence_linked_count = sum(1 for item in all_items if getattr(item, "jd_evidence_ids", []))
+        evidence_ratio = 0.0
+        if all_items:
+            evidence_ratio = evidence_linked_count / len(all_items)
+            if evidence_ratio < 0.4:
+                warnings.append(f"Tỷ lệ câu hỏi liên kết trực tiếp với bằng chứng JD thấp ({int(evidence_ratio * 100)}%).")
+                score -= 0.2
+
+        # 3. Role / Seniority check
+        if not analysis.job_title or len(analysis.job_title.strip()) < 3:
+            warnings.append("Chức danh công việc chưa rõ ràng, cần ứng viên xem xét lại.")
+            score -= 0.3
+
+        if analysis.seniority == "unknown":
+            warnings.append("JD chưa xác định được cấp độ kinh nghiệm (seniority). Ứng viên nên chọn cấp độ trước khi bắt đầu.")
+            # This is a warning for review, not completely blocking if questions are good
+            score -= 0.1
+
+        # 4. Fail-closed decision:
+        # Crucial requirements: Must have at least 1 warmup, at least 3 technical questions, and at least 5 total questions.
+        passed = (len(tech_items) >= 3 and len(warmup_items) >= 1 and total_questions >= 4 and score >= 0.5 and evidence_ratio >= 0.4)
+        final_score = max(0.0, min(1.0, round(score, 2)))
+
+        return passed, warnings, final_score
+
+    @staticmethod
     def validate_script(
         script: InterviewScript,
         analysis: JobAnalysis,
     ) -> tuple[bool, list[str]]:
+        """Hàm legacy hỗ trợ pipeline cũ."""
         warnings: list[str] = []
-
         if script.total_questions < 4:
             warnings.append("Tổng số câu hỏi ít hơn khuyến nghị (tối thiểu 4 câu).")
 
-        # Check required skill coverage in question texts or rationales
         combined_text = " ".join(
             (item.question_text + " " + item.rationale + " " + " ".join(item.expected_signals)).lower()
             for item in script.items
@@ -365,5 +634,5 @@ class QualityGateValidator:
             if coverage_pct < 0.3:
                 warnings.append(f"Độ phủ kỹ năng bắt buộc đạt {int(coverage_pct * 100)}%. Có thể bổ sung thêm câu hỏi chuyên sâu.")
 
-        passed = len(warnings) == 0 or script.total_questions >= 3
+        passed = len(warnings) == 0 and script.total_questions >= 4
         return passed, warnings

@@ -196,6 +196,19 @@ async def handle_voice_websocket_session(
                     role_name = role_rec.role_name
             except Exception:
                 pass
+
+        # Lookup immutable JD session snapshot if this session was launched from a JD job
+        system_prompt = None
+        try:
+            from ....application.jd_interview.session_context import get_jd_session_snapshot, build_jd_system_prompt
+            jd_snapshot = get_jd_session_snapshot(db_session, session_id)
+            if jd_snapshot:
+                role_name = jd_snapshot.role_title
+                level = jd_snapshot.seniority
+                language = jd_snapshot.language
+                system_prompt = build_jd_system_prompt(jd_snapshot)
+        except Exception:
+            pass
     finally:
         db_session.close()
 
@@ -218,7 +231,7 @@ async def handle_voice_websocket_session(
         level=level,
         language=language,
         voice="vi-VN-HoaiMyNeural" if language == "vi" else "en-US-JennyNeural",
-        system_prompt=None,
+        system_prompt=system_prompt,
         session_factory=session_factory,
         evaluation_service=getattr(container, "evaluation_service", None),
         user_id=authenticated_user_id,

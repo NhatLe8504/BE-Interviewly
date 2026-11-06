@@ -235,3 +235,38 @@ def test_jev_turn_judge_uses_typed_system_one_answers() -> None:
 
     judge.client._post = lambda _: {"answers": {"signal_0": {"score": 2.0}}}
     assert judge.judge("Question", ["cache"], {}, "Answer", []).source == "fallback"
+
+
+def test_snapshot_preserves_jd_v2_warmup_questions() -> None:
+    v2_items = [
+        {"stage": "warmup", "question": "Bạn hãy giới thiệu về kinh nghiệm kế toán của mình?", "signals": ["exp"]},
+        {"stage": "technical", "question": "Cách xử lý báo cáo thuế?", "signals": ["tax"]},
+        {"stage": "closing", "question": "Bạn có câu hỏi gì không?", "signals": ["q"]},
+    ]
+    flow = create_snapshot(v2_items, ["warmup", "technical", "closing"], 45)
+    warmup_items = [item for item in flow["items"] if item["stage"] == "warmup"]
+    assert len(warmup_items) == 1
+    assert warmup_items[0]["question"] == "Bạn hãy giới thiệu về kinh nghiệm kế toán của mình?"
+    assert warmup_topic(warmup_items[0]) == "Bạn hãy giới thiệu về kinh nghiệm kế toán của mình?"
+
+
+
+def test_create_snapshot_strict_mode_does_not_inject_generic_fallback() -> None:
+    # Warmup has no questions, technical has 1 question
+    script_items = [
+        {"id": "tech_1", "stage": "technical", "question": "Technical question only"}
+    ]
+    # With allow_generic_fallback=False (JD snapshot mode)
+    flow = create_snapshot(
+        script_items,
+        stages=["warmup", "technical"],
+        duration_minutes=30,
+        allow_generic_fallback=False,
+    )
+    # Warmup should NOT have generic opening-introduction or warmup-strengths
+    warmup_items = [it for it in flow["items"] if it["stage"] == "warmup"]
+    assert len(warmup_items) == 0
+
+    # Flow items must ONLY contain the single technical question from snapshot
+    assert len(flow["items"]) == 1
+    assert flow["items"][0]["id"] == "tech_1"

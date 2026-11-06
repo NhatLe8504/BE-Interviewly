@@ -60,6 +60,8 @@ class JDGenerationJob(Base):
     is_public: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, server_default="false",
     )
+    schema_version: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1")
+    selected_variant_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
 
     # Relationships
     normalized_jd: Mapped[NormalizedJDRecord | None] = relationship(
@@ -73,6 +75,9 @@ class JDGenerationJob(Base):
     )
     script: Mapped[InterviewScriptRecord | None] = relationship(
         "InterviewScriptRecord", back_populates="job", cascade="all, delete-orphan", uselist=False,
+    )
+    variants: Mapped[list[JDScriptVariantRecord]] = relationship(
+        "JDScriptVariantRecord", back_populates="job", cascade="all, delete-orphan",
     )
 
 
@@ -122,6 +127,14 @@ class JobAnalysisRecord(Base):
     technical_signals: Mapped[list[str] | None] = mapped_column(JSON, nullable=True)
     behavioral_signals: Mapped[list[str] | None] = mapped_column(JSON, nullable=True)
     confidence_score: Mapped[float] = mapped_column(Float, nullable=False, default=1.0)
+    industry: Mapped[str | None] = mapped_column(String(255), nullable=True, default="")
+    professional_domain: Mapped[str | None] = mapped_column(String(255), nullable=True, default="")
+    domain_confidence: Mapped[float] = mapped_column(Float, nullable=False, default=1.0)
+    constraints: Mapped[list[str] | None] = mapped_column(JSON, nullable=True)
+    evidence: Mapped[list[dict[str, Any]] | None] = mapped_column(JSON, nullable=True)
+    analysis_status: Mapped[str] = mapped_column(String(32), nullable=False, default="ready")
+    warnings: Mapped[list[str] | None] = mapped_column(JSON, nullable=True)
+    generation_source: Mapped[str] = mapped_column(String(32), nullable=False, default="llm")
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now(),
     )
@@ -167,3 +180,56 @@ class InterviewScriptRecord(Base):
     )
 
     job: Mapped[JDGenerationJob] = relationship("JDGenerationJob", back_populates="script")
+
+
+class JDScriptVariantRecord(Base):
+    __tablename__ = "jd_script_variants"
+    __table_args__ = (
+        Index("idx_jd_script_variants_job_id", "job_id"),
+        Index("idx_jd_script_variants_variant_id", "variant_id"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    job_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("jd_generation_jobs.job_id", ondelete="CASCADE"), nullable=False, index=True,
+    )
+    variant_id: Mapped[str] = mapped_column(String(64), nullable=False, unique=True, index=True)
+    schema_version: Mapped[int] = mapped_column(Integer, nullable=False, default=2)
+    context_version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    status: Mapped[str] = mapped_column(String(32), nullable=False, default="draft")
+    stage_pools: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False)
+    warnings: Mapped[list[str] | None] = mapped_column(JSON, nullable=True)
+    quality_score: Mapped[float] = mapped_column(Float, nullable=False, default=1.0)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now(),
+    )
+
+    job: Mapped[JDGenerationJob] = relationship("JDGenerationJob", back_populates="variants")
+
+
+class JDSessionSnapshotRecord(Base):
+    __tablename__ = "jd_session_snapshots"
+    __table_args__ = (
+        Index("idx_jd_session_snapshots_session_id", "session_id"),
+        Index("idx_jd_session_snapshots_job_id", "job_id"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    session_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("interview_sessions.session_id", ondelete="CASCADE"), nullable=False, unique=True, index=True,
+    )
+    job_id: Mapped[str] = mapped_column(String(36), nullable=False, index=True)
+    variant_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    context_version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    role_title: Mapped[str] = mapped_column(String(255), nullable=False)
+    domain: Mapped[str] = mapped_column(String(255), nullable=False, default="")
+    selection_seed: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    seniority: Mapped[str] = mapped_column(String(32), nullable=False, default="junior")
+    language: Mapped[str] = mapped_column(String(16), nullable=False, default="vi")
+    company: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    selected_stages: Mapped[list[str]] = mapped_column(JSON, nullable=False)
+    planned_question_ids_by_stage: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False)
+    stage_items: Mapped[list[dict[str, Any]]] = mapped_column(JSON, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now(),
+    )

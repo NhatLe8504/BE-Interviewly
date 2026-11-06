@@ -753,3 +753,134 @@ async def test_orchestrator_refuses_turns_when_completed() -> None:
     error_events = [e for e in conn.events if e.get("type") == "error"]
     assert len(error_events) == 1
     assert error_events[0]["is_completed"] is True
+
+
+
+@pytest.mark.anyio
+async def test_orchestrator_initializes_from_snapshot_over_legacy_job_script() -> None:
+    from app.infrastructure.persistence.models.jd_interview import JDSessionSnapshotRecord, JDGenerationJob
+
+    class FakeSnapshot:
+        stage_items = [
+            {"id": "snap_1", "stage": "technical", "question": "Snapshot Technical Question 1", "type": "domain_knowledge"},
+            {"id": "snap_2", "stage": "technical", "question": "Snapshot Technical Question 2", "type": "domain_knowledge"},
+        ]
+        selected_stages = ["technical"]
+
+    class FakeScript:
+        items = [
+            {"id": "old_1", "stage_key": "technical", "question_text": "Old Mutated Job Script Question"},
+        ]
+
+    class FakeJob:
+        script = FakeScript()
+
+    class FakeQuery:
+        def __init__(self, model_cls: Any) -> None:
+            self.model_cls = model_cls
+
+        def filter_by(self, **kwargs: Any) -> FakeQuery:
+            return self
+
+        def first(self) -> Any:
+            if self.model_cls == JDSessionSnapshotRecord:
+                return FakeSnapshot()
+            elif self.model_cls == JDGenerationJob:
+                return FakeJob()
+            return None
+
+    class MockDbSession:
+        def query(self, model_cls: Any) -> FakeQuery:
+            return FakeQuery(model_cls)
+
+        def add(self, obj: Any) -> None:
+            pass
+
+        def commit(self) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+    def mock_session_factory():
+        return MockDbSession()
+
+    conn = FakeVoiceConnection()
+    tts = FakeTTS()
+    llm = FakeLLM("Trả lời")
+
+    orch = VoiceInterviewOrchestrator(
+        session_id=888,
+        connection=conn,
+        tts=tts,
+        llm=llm,
+        session_factory=mock_session_factory,
+    )
+
+    # Trigger initialization
+    orch._initialize_flow()
+
+    # Must be initialized strictly from snapshot, NOT job.script
+    assert orch.flow is not None
+    flow_items = orch.flow["items"]
+    assert len(flow_items) == 2
+    assert flow_items[0]["question"] == "Snapshot Technical Question 1"
+    assert flow_items[1]["question"] == "Snapshot Technical Question 2"
+    assert not any("Old Mutated Job Script" in it["question"] for it in flow_items)
+
+
+@pytest.mark.anyio
+async def test_orchestrator_jd_session_never_falls_back_to_generic_bank_when_exhausted() -> None:
+    from app.infrastructure.persistence.models.jd_interview import JDSessionSnapshotRecord
+
+    class FakeSnapshot:
+        stage_items = [
+            {"id": "tech_only", "stage": "technical", "question": "Single Snapshot Question", "type": "domain_knowledge"},
+        ]
+        selected_stages = ["technical"]
+
+    class FakeQuery:
+        def __init__(self, model_cls: Any) -> None:
+            self.model_cls = model_cls
+
+        def filter_by(self, **kwargs: Any) -> FakeQuery:
+            return self
+
+        def first(self) -> Any:
+            if self.model_cls == JDSessionSnapshotRecord:
+                return FakeSnapshot()
+            return None
+
+    class MockDbSession:
+        def query(self, model_cls: Any) -> FakeQuery:
+            return FakeQuery(model_cls)
+
+        def close(self) -> None:
+            pass
+
+    def mock_session_factory():
+        return MockDbSession()
+
+    conn = FakeVoiceConnection()
+    tts = FakeTTS()
+    llm = FakeLLM("Trả lời")
+
+    orch = VoiceInterviewOrchestrator(
+        session_id=999,
+        connection=conn,
+        tts=tts,
+        llm=llm,
+        selected_stages=["technical"],
+        session_factory=mock_session_factory,
+    )
+    # Simulate non-flow mode resolution
+    orch.flow = None
+
+    # First question should be resolved from snapshot
+    orch._resolve_next_intent()
+    assert orch.current_intent_ctx is not None
+    assert orch.current_intent_ctx.intent == "Single Snapshot Question"
+
+    # Second call (pool exhausted) must NOT fallback to question bank
+    orch._resolve_next_intent()
+    assert orch.current_intent_ctx is None

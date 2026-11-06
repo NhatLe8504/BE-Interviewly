@@ -204,17 +204,34 @@ class VoiceInterviewOrchestrator:
         if self.flow:
             return
         script_items = []
+        target_stages = [stage.id for stage in self.active_stages]
+        is_jd_snapshot = False
         if self.session_factory:
             db = self.session_factory()
             try:
-                from ...infrastructure.persistence.models.jd_interview import JDGenerationJob
-                job = db.query(JDGenerationJob).filter_by(session_id=self.session_id).first()
-                script_items = job.script.items if job and hasattr(job, "script") and job.script and hasattr(job.script, "items") and job.script.items else []
+                from ...infrastructure.persistence.models.jd_interview import JDSessionSnapshotRecord, JDGenerationJob
+                # Priority 1: Immutable snapshot created at session start
+                snapshot = db.query(JDSessionSnapshotRecord).filter_by(session_id=self.session_id).first()
+                if snapshot and snapshot.stage_items:
+                    script_items = snapshot.stage_items
+                    is_jd_snapshot = True
+                    if snapshot.selected_stages:
+                        self.active_stages = self._resolve_stages(snapshot.selected_stages)
+                        target_stages = [stage.id for stage in self.active_stages]
+                else:
+                    # Priority 2: Fallback to job record if legacy session without snapshot
+                    job = db.query(JDGenerationJob).filter_by(session_id=self.session_id).first()
+                    if job and hasattr(job, "script") and job.script and hasattr(job.script, "items") and job.script.items:
+                        script_items = job.script.items
+            except Exception:
+                logging.getLogger("VoiceOrchestrator").exception("Failed to load interview script/snapshot")
             finally:
                 db.close()
+
         self.flow = create_snapshot(
-            script_items, [stage.id for stage in self.active_stages],
+            script_items, target_stages,
             self.total_duration_minutes, self.language,
+            allow_generic_fallback=not is_jd_snapshot,
         )
         self.current_stage_index = 0
         self.stage_time_limits = self.flow["budgets"]
@@ -496,14 +513,19 @@ class VoiceInterviewOrchestrator:
             if self.session_factory:
                 db = self.session_factory()
                 try:
-                    from ...infrastructure.persistence.models.jd_interview import JDGenerationJob
-                    jd_job = db.query(JDGenerationJob).filter_by(session_id=self.session_id).first()
-                    if jd_job and jd_job.script and jd_job.script.items:
-                        tech_items = [
-                            it for it in jd_job.script.items
-                            if str(it.get("section_type", "")).lower() in ("technical", "chuyên môn", "coding", "system_design")
-                        ]
-                        total_questions = len(tech_items) if tech_items else len(jd_job.script.items)
+                    from ...infrastructure.persistence.models.jd_interview import JDSessionSnapshotRecord, JDGenerationJob
+                    snapshot = db.query(JDSessionSnapshotRecord).filter_by(session_id=self.session_id).first()
+                    if snapshot and snapshot.stage_items:
+                        tech_items = [it for it in snapshot.stage_items if it.get("stage") == "technical"]
+                        total_questions = len(tech_items) if tech_items else len(snapshot.stage_items)
+                    else:
+                        jd_job = db.query(JDGenerationJob).filter_by(session_id=self.session_id).first()
+                        if jd_job and jd_job.script and jd_job.script.items:
+                            tech_items = [
+                                it for it in jd_job.script.items
+                                if str(it.get("section_type", "")).lower() in ("technical", "chuyên môn", "coding", "system_design")
+                            ]
+                            total_questions = len(tech_items) if tech_items else len(jd_job.script.items)
                 except Exception:
                     pass
                 finally:
@@ -2087,43 +2109,78 @@ class VoiceInterviewOrchestrator:
 
         db = self.session_factory()
         try:
-            # Check if this session was generated from a JD interview job
-            try:
-                from ...infrastructure.persistence.models.jd_interview import JDGenerationJob
-                jd_job = db.query(JDGenerationJob).filter_by(session_id=self.session_id).first()
-                if jd_job and jd_job.script and jd_job.script.items:
+            # 1. Tra cứu JDSessionSnapshotRecord bất biến (phiên JD v2)
+            from ...infrastructure.persistence.models.jd_interview import JDSessionSnapshotRecord, JDGenerationJob
+            snapshot = db.query(JDSessionSnapshotRecord).filter_by(session_id=self.session_id).first()
+            if snapshot:
+                # BẮT BUỘC: Nếu là phiên JD có snapshot, toàn bộ câu hỏi PHẢI đến từ snapshot.stage_items
+                # TUYỆT ĐỐI KHÔNG fallback xuống job.script hay ngân hàng chung!
+                if snapshot.stage_items:
+                    matching = [it for it in snapshot.stage_items if it.get("stage") == cur_stage.id]
+                    if matching:
+                        asked_texts = {
+                            turn["content"].strip().lower()
+                            for turn in self.conversation_history
+                            if turn.get("role") == "assistant" and turn.get("content")
+                        }
+                        used_ids_set = getattr(self, "_used_snapshot_q_ids", set())
+
+                        available = []
+                        for it in matching:
+                            q_id = str(it.get("id") or "")
+                            q_text = str(it.get("question") or it.get("question_text") or "").strip().lower()
+                            if q_id and q_id in used_ids_set:
+                                continue
+                            if q_text and any(q_text in a_txt or a_txt in q_text for a_txt in asked_texts if len(a_txt) > 15):
+                                continue
+                            available.append(it)
+
+                        if available:
+                            chosen = available[0]
+                            chosen_id = str(chosen.get("id") or "")
+                            if chosen_id:
+                                used_ids_set.add(chosen_id)
+                                self._used_snapshot_q_ids = used_ids_set
+                            self.current_intent_ctx = QuestionIntentContext(
+                                question_id=None,
+                                intent=chosen.get("question") or chosen.get("question_text", ""),
+                                stage_key=cur_stage.id,
+                                difficulty=3,
+                                question_type=chosen.get("type", "domain_knowledge"),
+                                topic_label=chosen.get("type", "Chuyên môn"),
+                            )
+                            return
+
+                # Hết câu hỏi trong snapshot của chặng này -> kết thúc chặng tự nhiên, KHÔNG fallback!
+                self.current_intent_ctx = None
+                return
+
+            # 2. Tra cứu JDGenerationJob legacy (chỉ cho phiên cũ không có snapshot)
+            jd_job = db.query(JDGenerationJob).filter_by(session_id=self.session_id).first()
+            if jd_job:
+                # Là phiên JD legacy -> TUYỆT ĐỐI KHÔNG fallback sang ngân hàng IT chung
+                if jd_job.script and jd_job.script.items:
                     items = jd_job.script.items
                     stage_matched = [
                         item for item in items
-                        if str(item.get("section_type", "")).lower() == cur_stage.id
+                        if str(item.get("stage_key") or item.get("section_type", "")).lower() == cur_stage.id
                     ]
-                    chosen = None
                     if stage_matched:
                         idx = min(self.turns_in_current_stage // 2, len(stage_matched) - 1)
                         chosen = stage_matched[idx]
-                    elif items:
-                        idx = (self.turns_in_current_stage // 2) % len(items)
-                        chosen = items[idx]
-
-                    if chosen:
-                        # Câu hỏi sinh từ kịch bản JD, KHÔNG thuộc ngân hàng câu hỏi
-                        # -> không gắn question_id để tránh gán kỹ năng sai.
                         self.current_intent_ctx = QuestionIntentContext(
                             question_id=None,
-                            intent=chosen.get("question_text", ""),
+                            intent=chosen.get("question_text") or chosen.get("question", ""),
                             stage_key=cur_stage.id,
                             difficulty=int(chosen.get("difficulty", 3)),
-                            question_type=chosen.get("question_type") or {
-                                "behavioral": "behavioral", "scenario": "situational",
-                                "technical": "technical", "system_design": "technical",
-                                "role_specific": "technical",
-                            }.get(chosen.get("section_type"), "generic"),
+                            question_type=chosen.get("subtype") or chosen.get("question_type") or "domain_knowledge",
                             topic_label=chosen.get("competency_name") or chosen.get("section_type", "Chuyên môn"),
                         )
                         return
-            except Exception:
-                pass
+                self.current_intent_ctx = None
+                return
 
+            # 3. Phiên phỏng vấn ngân hàng câu hỏi chung (không phải JD)
             exclude_used_ids = (
                 QuestionSelectionService.get_used_question_ids(db, self.session_id)
                 if exclude_used else []
@@ -2140,10 +2197,11 @@ class VoiceInterviewOrchestrator:
                 self.current_intent_ctx = intents[0]
                 db.commit()
             else:
-                # Hết câu hỏi phù hợp -> để AI hỏi tự do, KHÔNG liên kết bừa.
                 self.current_intent_ctx = None
         except Exception:
             db.rollback()
+            logging.getLogger("VoiceOrchestrator").exception("Error resolving next question intent")
+            self.current_intent_ctx = None
         finally:
             db.close()
 
@@ -2187,6 +2245,61 @@ class VoiceInterviewOrchestrator:
                     self._active_task = asyncio.create_task(self._stream_predefined_text(text))
             return
         await self.cancel_current_generation()
+
+        # Reroll cho phiên JD từ snapshot
+        if self.session_factory:
+            try:
+                from ...infrastructure.persistence.models.jd_interview import JDSessionSnapshotRecord
+                db_jd = self.session_factory()
+                try:
+                    snapshot = db_jd.query(JDSessionSnapshotRecord).filter_by(session_id=self.session_id).first()
+                    if snapshot:
+                        cur_stage = self.get_current_stage()
+                        matching = [it for it in (snapshot.stage_items or []) if it.get("stage") == cur_stage.id]
+                        asked_texts = {
+                            turn["content"].strip().lower()
+                            for turn in self.conversation_history
+                            if turn.get("role") == "assistant" and turn.get("content")
+                        }
+                        used_ids_set = getattr(self, "_used_snapshot_q_ids", set())
+
+                        available = []
+                        for it in matching:
+                            q_id = str(it.get("id") or "")
+                            q_text = str(it.get("question") or it.get("question_text") or "").strip().lower()
+                            if q_id and q_id in used_ids_set:
+                                continue
+                            if q_text and any(q_text in a_txt or a_txt in q_text for a_txt in asked_texts if len(a_txt) > 15):
+                                continue
+                            available.append(it)
+
+                        if available:
+                            chosen = available[0]
+                            chosen_id = str(chosen.get("id") or "")
+                            if chosen_id:
+                                used_ids_set.add(chosen_id)
+                                self._used_snapshot_q_ids = used_ids_set
+                            self.current_intent_ctx = QuestionIntentContext(
+                                question_id=None,
+                                intent=chosen.get("question") or chosen.get("question_text", ""),
+                                stage_key=cur_stage.id,
+                                difficulty=3,
+                                question_type=chosen.get("type", "domain_knowledge"),
+                                topic_label=chosen.get("type", "Chuyên môn"),
+                            )
+                            await self.set_state(VoiceSessionState.THINK)
+                            self._active_task = asyncio.create_task(
+                                self._stream_predefined_text(chosen.get("question") or chosen.get("question_text", ""))
+                            )
+                            return
+                        else:
+                            await self.set_state(VoiceSessionState.LISTEN)
+                            return
+                finally:
+                    db_jd.close()
+            except Exception:
+                pass
+
         if (
             not self.session_factory
             or not self.current_intent_ctx

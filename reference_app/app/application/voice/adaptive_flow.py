@@ -83,37 +83,60 @@ def is_candidate_cannot_answer(text: str) -> bool:
 
 
 def warmup_topic(item: dict[str, Any], language: str = "vi") -> str:
-    question = str(item.get("question", "")).lower()
+    q = item.get("question")
+    # Normalize legacy or overly technical probes (such as CI/CD, latency, architecture) to conversational warmup
+    if q and any(term in str(q).lower() for term in _TECH_KEYWORDS + ("ci/cd", "ci-cd", "pipeline", "latency")):
+        q = None
+    if q and item.get("id") not in ("opening-introduction", "warmup-strengths", "fallback-warmup"):
+        return str(q)
+    question = str(q or item.get("question") or "").lower()
     strengths = item.get("id") == "warmup-strengths" or any(
         term in question for term in ("điểm mạnh", "điểm yếu", "strength", "weakness")
     )
     return _WARMUP_TOPICS["vi" if language == "vi" else "en"][int(strengths)]
 
 
-def create_snapshot(script_items: list[dict[str, Any]], stages: list[str], duration_minutes: int, language: str = "vi") -> dict[str, Any]:
+def create_snapshot(script_items: list[dict[str, Any]], stages: list[str], duration_minutes: int, language: str = "vi", allow_generic_fallback: bool = True) -> dict[str, Any]:
     active = [stage for stage in _STAGE_WEIGHTS if stage in stages] or ["technical"]
     items: list[dict[str, Any]] = []
+    has_custom_warmup = False
+
     for index, raw in enumerate(script_items):
-        stage = _STAGE_FOR_SECTION.get(str(raw.get("section_type", "")).lower())
-        if not raw.get("question_text"):
+        # Support JD v2 direct stage mapping or legacy section_type
+        stage = raw.get("stage") or raw.get("stage_key") or _STAGE_FOR_SECTION.get(str(raw.get("section_type", "")).lower())
+        q_text = raw.get("question") or raw.get("question_text")
+        if not q_text:
             continue
-        question = str(raw["question_text"]).strip()
-        if stage == "warmup":
+        question = str(q_text).strip()
+
+        # If item has explicit stage from JD snapshot, preserve it without filtering
+        is_v2 = bool(raw.get("stage") or raw.get("stage_key"))
+        if not is_v2 and stage == "warmup":
             if any(term in question.lower() for term in _TECH_KEYWORDS):
                 stage = "technical"
             else:
                 continue
+
         if stage not in active:
             continue
-        signals = [str(signal).strip()[:160] for signal in (raw.get("expected_signals") or [])[:6] if str(signal).strip()]
+
+        if stage == "warmup":
+            has_custom_warmup = True
+
+        raw_signals = raw.get("signals") or raw.get("expected_signals") or []
+        signals = [str(signal).strip()[:160] for signal in raw_signals[:6] if str(signal).strip()]
+        item_id = str(raw.get("id") or f"jd-{index}")
+
         items.append({
-            "id": f"jd-{index}", "stage": stage, "question": question,
-            "type": str(raw.get("section_type", "technical")),
+            "id": item_id, "stage": stage, "question": question,
+            "type": str(raw.get("type") or raw.get("subtype") or raw.get("section_type", "technical")),
             "signals": signals or ["Answer addresses the question with a concrete example"],
             "required": raw.get("required", True) is not False, "status": "not_asked",
             "evidence": {}, "answers": [], "probes": 0,
         })
-    if "warmup" in active:
+
+    # Only append generic opening questions if allowed AND no custom warmup was supplied
+    if allow_generic_fallback and "warmup" in active and not has_custom_warmup:
         items.append({
             "id": "opening-introduction", "stage": "warmup",
             "question": _WARMUP_TOPICS["vi" if language == "vi" else "en"][0],
@@ -126,14 +149,17 @@ def create_snapshot(script_items: list[dict[str, Any]], stages: list[str], durat
             "type": "introduction", "signals": _WARMUP_SIGNALS["vi" if language == "vi" else "en"][1][:],
             "required": True, "status": "not_asked", "evidence": {}, "answers": [], "probes": 0,
         })
-    for stage in active:
-        if not any(item["stage"] == stage for item in items):
-            items.append({
-                "id": f"fallback-{stage}", "stage": stage,
-                "question": (_FALLBACK_QUESTIONS if language == "vi" else _FALLBACK_EN)[stage], "type": stage,
-                "signals": ["Answer addresses the question with a concrete example"],
-                "required": True, "status": "not_asked", "evidence": {}, "answers": [], "probes": 0,
-            })
+
+    # Only append stage fallback questions if generic fallback is allowed
+    if allow_generic_fallback:
+        for stage in active:
+            if not any(item["stage"] == stage for item in items):
+                items.append({
+                    "id": f"fallback-{stage}", "stage": stage,
+                    "question": (_FALLBACK_QUESTIONS if language == "vi" else _FALLBACK_EN)[stage], "type": stage,
+                    "signals": ["Answer addresses the question with a concrete example"],
+                    "required": True, "status": "not_asked", "evidence": {}, "answers": [], "probes": 0,
+                })
     items.sort(key=lambda item: active.index(item["stage"]))
     weight_total = sum(_STAGE_WEIGHTS[stage] for stage in active)
     total_seconds = max(5, int(duration_minutes)) * 60
