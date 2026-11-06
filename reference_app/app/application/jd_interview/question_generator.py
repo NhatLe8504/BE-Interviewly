@@ -113,13 +113,17 @@ class ParallelQuestionGenerator:
                     "max_tokens": 4096,
                 }
                 async with httpx.AsyncClient(timeout=40.0) as client:
-                    for attempt in range(3):
+                    for attempt in range(5):
                         resp = await client.post(f"{self.base_url}/chat/completions", headers=headers, json=payload)
-                        if resp.status_code != 429 or attempt == 2:
+                        if resp.status_code != 429 or attempt == 4:
                             break
-                        retry_after = resp.headers.get("Retry-After")
-                        delay = float(retry_after) if retry_after and retry_after.isdigit() else 2 ** attempt
-                        await asyncio.sleep(min(30, delay))
+                        retry_after = resp.headers.get("Retry-After", "")
+                        retry_match = re.search(r"try again in\s+([\d.]+)s", resp.text, re.IGNORECASE)
+                        try:
+                            delay = float(retry_after)
+                        except ValueError:
+                            delay = float(retry_match.group(1)) if retry_match else 5 * (attempt + 1)
+                        await asyncio.sleep(min(90, max(1, delay + 1)))
                     resp.raise_for_status()
                     data = resp.json()
                     content = data["choices"][0]["message"]["content"]
@@ -321,7 +325,7 @@ class ParallelQuestionGenerator:
         difficulty_offset: int = 0,
     ) -> dict[str, list[ScriptItem]]:
         evidence = [{"id": ev.id, "quote": ev.quote, "section": ev.section} for ev in analysis.evidence]
-        semaphore = asyncio.Semaphore(2)
+        semaphore = asyncio.Semaphore(1)
         difficulty = max(1, min(5, blueprint.target_difficulty + difficulty_offset))
         domain = analysis.professional_domain or analysis.industry or "Chuyên môn"
 
