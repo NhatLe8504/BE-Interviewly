@@ -29,7 +29,7 @@ from .schemas import CompetencyBatchOutputSchema, JDStagePoolOutputSchema
 
 logger = logging.getLogger(__name__)
 
-JD_POOL_TARGETS = {"warmup": 10, "technical": 20, "closing": 10}
+JD_POOL_TARGETS = {"warmup": 4, "technical": 15, "closing": 4}
 JD_BATCH_SIZE = 4
 
 
@@ -359,7 +359,7 @@ class ParallelQuestionGenerator:
             actual = len(pools.get(stage, []))
             if actual < target:
                 warnings.append(f"{stage}: only {actual}/{target} distinct JD questions were generated.")
-            if actual < {"warmup": 8, "technical": 16, "closing": 8}[stage]:
+            if actual < target:
                 complete = False
         return complete
 

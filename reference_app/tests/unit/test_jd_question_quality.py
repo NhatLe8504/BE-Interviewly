@@ -180,7 +180,7 @@ def test_large_pool_uses_job_profession_and_unique_batch_questions(monkeypatch) 
     monkeypatch.setattr(generator, "_generate_stage_pool", fake_batch)
     pools = asyncio.run(generator.generate_stage_pools(blueprint, analysis))
     assert {stage: len(items) for stage, items in pools.items()} == {
-        "warmup": 10, "technical": 20, "closing": 10,
+        "warmup": 4, "technical": 15, "closing": 4,
     }
     assert set(domains) == {"Phát triển phần mềm / AI"}
     assert all(len({item.question_text for item in items}) == len(items) for items in pools.values())
