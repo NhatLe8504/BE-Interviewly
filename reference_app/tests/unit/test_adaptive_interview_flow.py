@@ -285,6 +285,13 @@ def test_ambiguous_answer_is_clarified_once_then_moves_on() -> None:
     assert first["status"] == "completed_unresolved"
     assert first["reason"] == "clarification_limit"
     assert current_item(flow)["question"] == "Explain your API design"
+    flow = create_snapshot([
+        {"stage": "technical", "question": "Explain your cache strategy", "signals": ["cache"]},
+        {"stage": "technical", "question": "Explain your API design", "signals": ["api"]},
+    ], ["technical"], 30)
+    assert apply_judgment(flow, unclear, 1, "Không rõ") == ("clarify", None)
+    assert apply_judgment(flow, TurnJudgment(disposition="off_topic", source="jev"),
+                          2, "Một ý khác") == ("next_item", None)
 
 
 def test_clear_answer_after_clarification_can_be_probed_normally() -> None:

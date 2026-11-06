@@ -1528,7 +1528,7 @@ class VoiceInterviewOrchestrator:
             )
             follow_up_note = (
                 (" Chỉ phản hồi tự nhiên; không tự chuyển câu hoặc chặng." if not current_item(self.flow) else
-                 " Chỉ phản hồi ngắn và hỏi sâu đúng điểm còn thiếu; không tự chuyển câu hoặc chặng.")
+                 " Chỉ đào sâu khi bộ đánh giá yêu cầu; nếu cần làm rõ, hỏi ngắn một lần; không tự chuyển câu hoặc chặng.")
                 if self.flow else
                 f" ĐÂY LÀ LƯỢT PHẢN BIỆN: Phân tích ngắn gọn câu trả lời vừa rồi của ứng viên (1 câu) và đặt một câu hỏi đào sâu hóc búa, thử thách phản biện về trade-offs, edge cases hoặc đánh đố giải pháp phù hợp với level {self.level}."
                 if is_follow_up
@@ -1638,12 +1638,7 @@ class VoiceInterviewOrchestrator:
                     "Nối tiếp tự nhiên từ ý của ứng viên rồi chuyển chủ đề." if previous_item else
                     "Bắt đầu trao đổi tự nhiên."
                 )
-                if instruction == "clarify_once":
-                    messages.append({"role": "system", "content": (
-                        "Ứng viên vừa trả lời khó hiểu. Hỏi lại MỘT lần bằng một câu ngắn, dễ hiểu, "
-                        "bám đúng câu hỏi hiện tại; không đánh giá hay đặt câu hỏi mới."
-                    )})
-                elif cur_stage.id == StageId.WARMUP.value:
+                if cur_stage.id == StageId.WARMUP.value:
                     messages.append({"role": "system", "content": (
                         f"{bridge} Nội dung khởi động: {warmup_topic(next_question_item, self.language)} "
                         "Chỉ hỏi một câu ngắn để hiểu sơ qua, không đòi dự án cụ thể, "

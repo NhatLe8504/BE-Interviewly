@@ -250,7 +250,9 @@ def apply_judgment(flow: dict[str, Any], judgment: TurnJudgment, turn_id: int, a
         any(value.get("score", 0) >= 1 for value in item["evidence"].values()) or
         (judgment.source != "jev" and len(answer.split()) >= 4)
     )
-    if unclear:
+    if unclear or (item.get("clarifications", 0) and judgment.source == "jev"
+                 and judgment.disposition == "off_topic"
+                 and not any(value.get("score", 0) >= threshold for value in item["evidence"].values())):
         if item.get("clarifications", 0) == 0:
             item["clarifications"] = 1
             return "clarify", None
