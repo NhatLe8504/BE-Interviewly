@@ -242,11 +242,22 @@ def apply_judgment(flow: dict[str, Any], judgment: TurnJudgment, turn_id: int, a
     threshold = 1.0 if item["stage"] == "warmup" else 1.8
     missing = [signal for signal in item["signals"] if item["evidence"].get(signal, {}).get("score", 0) < threshold]
     cannot_answer = judgment.disposition == "cannot_answer" or is_candidate_cannot_answer(answer)
+    unclear = judgment.source == "jev" and judgment.disposition == "needs_clarification" and not any(
+        value.get("score", 0) >= threshold for value in item["evidence"].values()
+    )
     item["discussed"] = item.get("discussed", False) or (
         judgment.disposition in ("responsive", "needs_clarification") or
         any(value.get("score", 0) >= 1 for value in item["evidence"].values()) or
         (judgment.source != "jev" and len(answer.split()) >= 4)
     )
+    if unclear:
+        if item.get("clarifications", 0) == 0:
+            item["clarifications"] = 1
+            return "clarify", None
+        item["status"] = "completed_unresolved"
+        item["reason"] = "clarification_limit"
+        flow["current_item"] = None
+        return "next_item", None
     if item["stage"] == "warmup":
         skip_requested = (
             any(phrase in answer.lower() for phrase in _SKIP_PHRASES) and

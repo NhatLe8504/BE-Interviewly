@@ -1185,6 +1185,11 @@ class VoiceInterviewOrchestrator:
             action, target = apply_judgment(self.flow, judgment, turn_id, answer)
             self._save_flow()
             await self._emit_flow_progress()
+            if action == "clarify":
+                self._adaptive_probe_target = "clarify_once"
+                self.current_turn_id += 1
+                self._active_task = asyncio.create_task(self._run_llm_and_tts_pipeline())
+                return
             if action in ("probe", "probe_warmup"):
                 self._adaptive_probe_target = target
                 self.current_turn_id += 1
@@ -1633,7 +1638,12 @@ class VoiceInterviewOrchestrator:
                     "Nối tiếp tự nhiên từ ý của ứng viên rồi chuyển chủ đề." if previous_item else
                     "Bắt đầu trao đổi tự nhiên."
                 )
-                if cur_stage.id == StageId.WARMUP.value:
+                if instruction == "clarify_once":
+                    messages.append({"role": "system", "content": (
+                        "Ứng viên vừa trả lời khó hiểu. Hỏi lại MỘT lần bằng một câu ngắn, dễ hiểu, "
+                        "bám đúng câu hỏi hiện tại; không đánh giá hay đặt câu hỏi mới."
+                    )})
+                elif cur_stage.id == StageId.WARMUP.value:
                     messages.append({"role": "system", "content": (
                         f"{bridge} Nội dung khởi động: {warmup_topic(next_question_item, self.language)} "
                         "Chỉ hỏi một câu ngắn để hiểu sơ qua, không đòi dự án cụ thể, "
@@ -1667,7 +1677,12 @@ class VoiceInterviewOrchestrator:
             elif self.flow and self._adaptive_probe_target and not is_transitioning:
                 instruction = self._adaptive_probe_target
                 self._adaptive_probe_target = None
-                if cur_stage.id == StageId.WARMUP.value:
+                if instruction == "clarify_once":
+                    messages.append({"role": "system", "content": (
+                        "Ứng viên vừa trả lời khó hiểu. Hỏi lại MỘT lần bằng một câu ngắn, dễ hiểu, "
+                        "bám đúng câu hỏi hiện tại; không đánh giá hay đặt câu hỏi mới."
+                    )})
+                elif cur_stage.id == StageId.WARMUP.value:
                     messages.append({"role": "system", "content": (
                         "Ứng viên vừa trả lời, nhưng nội dung sau vẫn chưa rõ: "
                         f"{instruction}. Tiếp lời tự nhiên dựa trên điều họ thực sự vừa nói, "

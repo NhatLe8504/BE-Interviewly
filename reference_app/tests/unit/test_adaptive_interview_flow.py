@@ -270,3 +270,28 @@ def test_create_snapshot_strict_mode_does_not_inject_generic_fallback() -> None:
     # Flow items must ONLY contain the single technical question from snapshot
     assert len(flow["items"]) == 1
     assert flow["items"][0]["id"] == "tech_1"
+
+def test_ambiguous_answer_is_clarified_once_then_moves_on() -> None:
+    flow = create_snapshot([
+        {"stage": "technical", "question": "Explain your cache strategy", "signals": ["cache"]},
+        {"stage": "technical", "question": "Explain your API design", "signals": ["api"]},
+    ], ["technical"], 30)
+    first = current_item(flow)
+    unclear = TurnJudgment(disposition="needs_clarification", source="jev")
+    assert apply_judgment(flow, unclear, 1, "Em có cái đó...") == ("clarify", None)
+    assert first["clarifications"] == 1
+    assert first["probes"] == 0
+    assert apply_judgment(flow, unclear, 2, "Ý em là vậy...") == ("next_item", None)
+    assert first["status"] == "completed_unresolved"
+    assert first["reason"] == "clarification_limit"
+    assert current_item(flow)["question"] == "Explain your API design"
+
+
+def test_clear_answer_after_clarification_can_be_probed_normally() -> None:
+    flow = create_snapshot([
+        {"stage": "technical", "question": "Explain your cache strategy", "signals": ["cache", "latency"]},
+    ], ["technical"], 30)
+    assert apply_judgment(flow, TurnJudgment(disposition="needs_clarification", source="jev"),
+                          1, "Không rõ lắm") == ("clarify", None)
+    assert apply_judgment(flow, TurnJudgment({"cache": 2.3}, disposition="responsive", source="jev"),
+                          2, "Tôi dùng Redis để cache") == ("probe", "latency")
