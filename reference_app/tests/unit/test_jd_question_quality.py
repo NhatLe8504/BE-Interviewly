@@ -173,6 +173,7 @@ def test_large_pool_uses_job_profession_and_unique_batch_questions(monkeypatch) 
                 question_text=f"Explain {kwargs['stage_key']} {uuid.uuid5(uuid.NAMESPACE_DNS, str((kwargs['stage_key'], kwargs['batch_index'], index))).hex[:24]}?",
                 rationale="JD", difficulty=3, expected_signals=["Explain"], red_flags=[],
                 stage_key=kwargs["stage_key"], jd_evidence_ids=["ev_1"],
+                subtype="introduction" if kwargs["stage_key"] == "warmup" else "domain_knowledge",
             )
             for index in range(kwargs["question_count"])
         ]

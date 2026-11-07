@@ -41,7 +41,6 @@ class JDQueueManager:
                     86400,
                     json.dumps(job_data, ensure_ascii=False),
                 )
-                self.redis.lpush(self.QUEUE_KEY, json.dumps({"job_id": job_id}, ensure_ascii=False))
                 return job_id
             except Exception as exc:
                 logger.warning("Failed to push to Redis queue, using memory fallback: %s", exc)

@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import asyncio
 from dataclasses import replace
 import difflib
 import logging
@@ -9,6 +8,7 @@ from typing import Any, Awaitable, Callable
 import uuid
 from datetime import datetime, timezone
 import httpx
+from ...infrastructure.queue.groq_limiter import GroqRateLimited, cooldown, reconcile, reserve
 
 from ...domain.errors import DomainValidationError
 from ...domain.jd_interview import (
@@ -31,10 +31,6 @@ logger = logging.getLogger(__name__)
 
 JD_POOL_TARGETS = {"warmup": 5, "technical": 15, "closing": 5}
 JD_BATCH_SIZE = 5
-
-
-class JDQuestionRateLimited(RuntimeError):
-    pass
 
 
 def _is_semantically_duplicate(q1: str, q2: str, threshold: float = 0.9) -> bool:
@@ -107,7 +103,7 @@ class ParallelQuestionGenerator:
             focus = focus_items[(batch_index + variant_index) % len(focus_items)] if focus_items else role
         prompt += f"\nBatch {batch_index + 1}, variant {variant_index + 1}. Focus on: {focus}. Produce distinct questions, not rephrasings of generic introductions or closings."
         if previous_questions:
-            prompt += "\nAlready accepted questions; do not repeat their intent or paraphrase them:\n" + "\n".join(f"- {question}" for question in previous_questions[-45:])
+            prompt += "\nAlready accepted questions; do not repeat their intent or paraphrase them:\n" + "\n".join(f"- {question[:140]}" for question in previous_questions[-25:])
         items: list[ScriptItem] = []
         if self.api_key:
             try:
@@ -126,24 +122,13 @@ class ParallelQuestionGenerator:
                     "max_tokens": 4096,
                 }
                 async with httpx.AsyncClient(timeout=40.0) as client:
-                    for attempt in range(2):
-                        resp = await client.post(f"{self.base_url}/chat/completions", headers=headers, json=payload)
-                        if resp.status_code != 429:
-                            break
-                        retry_after = resp.headers.get("Retry-After", "")
-                        retry_match = re.search(r"try again in\s+([\d.]+)s", resp.text, re.IGNORECASE)
-                        try:
-                            delay = float(retry_after)
-                        except ValueError:
-                            delay = float(retry_match.group(1)) if retry_match else 5
-                        if attempt == 1 or delay > 20:
-                            raise JDQuestionRateLimited("AI đang giới hạn lượt gọi (429); chưa thể sinh tiếp. Câu đã tạo (nếu có) vẫn được giữ lại.")
-                        wait_seconds = max(1, delay + 1)
-                        if on_rate_limit:
-                            await on_rate_limit(stage_key, int(wait_seconds))
-                        await asyncio.sleep(wait_seconds)
+                    await reserve(self.model, prompt, payload["max_tokens"])
+                    resp = await client.post(f"{self.base_url}/chat/completions", headers=headers, json=payload)
+                    if resp.status_code == 429:
+                        raise await cooldown(self.model, resp.headers, resp.text)
                     resp.raise_for_status()
                     data = resp.json()
+                    await reconcile(self.model, prompt, payload["max_tokens"], data.get("usage") or {})
                     content = data["choices"][0]["message"]["content"]
                     parsed = _extract_json_from_llm(content)
 
@@ -177,7 +162,7 @@ class ParallelQuestionGenerator:
                                     source="generated",
                                 )
                             )
-            except JDQuestionRateLimited:
+            except GroqRateLimited:
                 raise
             except Exception as exc:
                 logger.warning("Stage pool generation failed for %s: %s", stage_key, exc)
@@ -343,20 +328,22 @@ class ParallelQuestionGenerator:
         analysis: JobAnalysis,
         language: str = "vi",
         difficulty_offset: int = 0,
-        on_batch: Callable[[str, dict[str, list[ScriptItem]]], Awaitable[None]] | None = None,
+        on_batch: Callable[[str, int, dict[str, list[ScriptItem]]], Awaitable[None]] | None = None,
         previous_questions: list[str] | None = None,
         on_rate_limit: Callable[[str, int], Awaitable[None]] | None = None,
+        initial_pools: dict[str, list[ScriptItem]] | None = None,
+        completed_batches: set[str] | None = None,
     ) -> dict[str, list[ScriptItem]]:
         evidence = [{"id": ev.id, "quote": ev.quote, "section": ev.section} for ev in analysis.evidence]
-        accepted_questions = list(previous_questions or [])
-        semaphore = asyncio.Semaphore(1)
+        pools: dict[str, list[ScriptItem]] = {stage: list((initial_pools or {}).get(stage, [])) for stage in JD_POOL_TARGETS}
+        accepted_questions = list(previous_questions or []) + [item.question_text for items in pools.values() for item in items]
+        completed_batches = completed_batches or set()
         difficulty = max(1, min(5, blueprint.target_difficulty + difficulty_offset))
         domain = analysis.professional_domain or analysis.industry or "Chuyên môn"
 
         async def generate_batch(stage: str, batch_index: int, count: int) -> list[ScriptItem]:
-            async with semaphore:
-                return await self._generate_stage_pool(
-                    stage_key=stage, role=blueprint.target_role, seniority=blueprint.seniority,
+            return await self._generate_stage_pool(
+                stage_key=stage, role=blueprint.target_role, seniority=blueprint.seniority,
                     industry=domain, question_count=count,
                     difficulty=1 if stage == "closing" else max(1, difficulty - (stage == "warmup")),
                     responsibilities=analysis.responsibilities, required_skills=analysis.required_skills,
@@ -366,25 +353,34 @@ class ParallelQuestionGenerator:
                     variant_index=1 if difficulty_offset else 0,
                     previous_questions=accepted_questions,
                     on_rate_limit=on_rate_limit,
-                )
+            )
 
         batches = [
             (stage, index, min(JD_BATCH_SIZE, target - index * JD_BATCH_SIZE))
             for stage, target in JD_POOL_TARGETS.items()
             for index in range((target + JD_BATCH_SIZE - 1) // JD_BATCH_SIZE)
         ]
-        pools: dict[str, list[ScriptItem]] = {stage: [] for stage in JD_POOL_TARGETS}
         for stage, index, count in batches:
-            items = await generate_batch(stage, index, count)
-            for item in items:
-                if stage == "warmup" and (item.subtype not in ("introduction", "behavioral") or re.search(r"\b(sql|api|database|architecture|thuật toán|cơ sở dữ liệu)\b", item.question_text, re.IGNORECASE)):
-                    continue
-                if not any(_is_semantically_duplicate(item.question_text, existing, threshold=0.75) for existing in accepted_questions):
-                    pools[stage].append(item)
-                    accepted_questions.append(item.question_text)
-            pools[stage] = [replace(item, order_index=position) for position, item in enumerate(pools[stage][:JD_POOL_TARGETS[stage]], start=1)]
-            if on_batch:
-                await on_batch(stage, pools)
+            batch_id = f"{stage}:{index}"
+            if batch_id in completed_batches:
+                continue
+            before_count = len(pools[stage])
+            for quality_attempt in range(3):
+                needed = count - (len(pools[stage]) - before_count)
+                if needed <= 0:
+                    break
+                items = await generate_batch(stage, index + quality_attempt, needed)
+                for item in items:
+                    if stage == "warmup" and (item.subtype not in ("introduction", "behavioral") or re.search(r"\b(sql|api|database|architecture|thuật toán|cơ sở dữ liệu)\b", item.question_text, re.IGNORECASE)):
+                        continue
+                    if not any(_is_semantically_duplicate(item.question_text, existing, threshold=0.75) for existing in accepted_questions):
+                        pools[stage].append(item)
+                        accepted_questions.append(item.question_text)
+                pools[stage] = [replace(item, order_index=position) for position, item in enumerate(pools[stage][:JD_POOL_TARGETS[stage]], start=1)]
+                if on_batch:
+                    await on_batch(stage, index, pools)
+                if not items:
+                    break
         return pools
 
     @staticmethod
@@ -405,16 +401,18 @@ class ParallelQuestionGenerator:
         analysis: JobAnalysis,
         language: str = "vi",
         num_variants: int = 1,
-        on_batch: Callable[[int, str, dict[str, list[ScriptItem]]], Awaitable[None]] | None = None,
+        on_batch: Callable[[int, str, int, dict[str, list[ScriptItem]]], Awaitable[None]] | None = None,
         on_rate_limit: Callable[[str, int], Awaitable[None]] | None = None,
+        initial_pools: dict[str, list[ScriptItem]] | None = None,
+        completed_batches: set[str] | None = None,
     ) -> list[JDScriptVariantV2]:
         """Sinh các biến thể bộ đề độc lập, có thể chọn lọc."""
         # Variant 1: standard blueprint difficulty
-        async def report_first(stage: str, pools: dict[str, list[ScriptItem]]) -> None:
+        async def report_first(stage: str, batch_index: int, pools: dict[str, list[ScriptItem]]) -> None:
             if on_batch:
-                await on_batch(1, stage, pools)
+                await on_batch(1, stage, batch_index, pools)
 
-        pools_v1 = await self.generate_stage_pools(blueprint, analysis, language=language, difficulty_offset=0, on_batch=report_first, on_rate_limit=on_rate_limit)
+        pools_v1 = await self.generate_stage_pools(blueprint, analysis, language=language, difficulty_offset=0, on_batch=report_first, on_rate_limit=on_rate_limit, initial_pools=initial_pools, completed_batches=completed_batches)
         v1_passed, v1_warnings, v1_score = QualityGateValidator.validate_pools(pools_v1, analysis)
         v1_passed = self._validate_pool_size(pools_v1, v1_warnings) and v1_passed
 
@@ -438,9 +436,9 @@ class ParallelQuestionGenerator:
         # Variant 2 if requested and JD has enough detail
         if num_variants >= 2 and (len(analysis.required_skills) >= 2 or len(analysis.responsibilities) >= 3):
             # Variant 2 with slightly different focus or depth
-            async def report_second(stage: str, pools: dict[str, list[ScriptItem]]) -> None:
+            async def report_second(stage: str, batch_index: int, pools: dict[str, list[ScriptItem]]) -> None:
                 if on_batch:
-                    await on_batch(2, stage, pools)
+                    await on_batch(2, stage, batch_index, pools)
 
             previous = [item.question_text for items in pools_v1.values() for item in items]
             pools_v2 = await self.generate_stage_pools(blueprint, analysis, language=language, difficulty_offset=1 if blueprint.target_difficulty < 5 else -1, on_batch=report_second, previous_questions=previous)

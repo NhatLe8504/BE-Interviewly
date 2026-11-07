@@ -96,7 +96,7 @@ async def test_start_practice_from_job_pro_creates_and_schedules(monkeypatch):
         init_job_calls.append((user_id, source_type, checksum, request_payload, is_public))
         return "jd_test_123"
 
-    def _mock_schedule_jd_job(container, job_id):
+    async def _mock_schedule_jd_job(container, job_id):
         scheduled_jobs.append(job_id)
 
     mock_container = SimpleNamespace()

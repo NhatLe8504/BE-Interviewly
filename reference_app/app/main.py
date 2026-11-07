@@ -83,7 +83,7 @@ async def lifespan(app: FastAPI):
                         JDGenerationJob.updated_at >= datetime.now(timezone.utc) - timedelta(minutes=5),
                     ).all())
                 for (job_id,) in pending_jd_ids:
-                    schedule_jd_job(container, job_id)
+                    await schedule_jd_job(container, job_id)
                 await asyncio.sleep(30)
             except asyncio.CancelledError:
                 break

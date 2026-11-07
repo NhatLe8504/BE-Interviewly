@@ -217,14 +217,14 @@ jobs:
 
             # Restart containers with Docker Compose
             echo '🐳 Building and restarting Docker Compose services...'
-            docker compose build api
+            docker compose build api jd-worker
             docker compose up -d --remove-orphans
 
             echo '⏳ Checking container status...'
             sleep 5
             docker compose ps
             echo '📋 Container logs (api):'
-            docker compose logs --tail=100 api
+            docker compose logs --tail=100 api jd-worker
 
             echo '✅ Deployment completed successfully!'
           "

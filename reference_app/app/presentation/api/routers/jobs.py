@@ -500,7 +500,7 @@ async def start_practice_from_job(
         },
     )
 
-    schedule_jd_job(container, generation_job_id)
+    await schedule_jd_job(container, generation_job_id)
 
     return StartJobPracticeOut(
         interview_id=generation_job_id,

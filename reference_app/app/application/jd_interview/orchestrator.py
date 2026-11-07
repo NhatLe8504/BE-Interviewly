@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from dataclasses import fields
 from typing import Any
 import uuid
 
@@ -9,6 +10,8 @@ from sqlalchemy.orm import sessionmaker
 from ...domain.errors import DomainValidationError
 from ...domain.jd_interview import (
     InterviewBlueprint,
+    BlueprintSection,
+    JDEvidence,
     InterviewScript,
     JDJobStatus,
     JDScriptVariantV2,
@@ -26,6 +29,7 @@ from ...infrastructure.persistence.models.jd_interview import (
     NormalizedJDRecord,
 )
 from ...infrastructure.queue.jd_queue import JDQueueManager
+from ...infrastructure.queue.groq_limiter import GroqRateLimited
 from .analyzer_service import InterviewPlannerService, JDAnalyzerService
 from .ingestion_service import FileIngestionService, TextNormalizer, UrlIngestionService
 from .question_generator import ParallelQuestionGenerator, QuestionAggregator, QualityGateValidator
@@ -57,6 +61,11 @@ class JDWorkflowOrchestrator:
         result: dict[str, Any] | None = None,
     ) -> None:
         status_val = status.value if hasattr(status, "value") else str(status)
+        if status_val not in (JDJobStatus.FAILED.value, JDJobStatus.COMPLETED.value):
+            with self.session_factory() as session:
+                existing = session.get(JDGenerationJob, job_id)
+                if existing is not None:
+                    progress_pct = max(existing.progress_pct, progress_pct)
 
         # 1. Update fast queue cache
         self.queue_manager.update_job_progress(
@@ -95,6 +104,18 @@ class JDWorkflowOrchestrator:
         custom_difficulty = options.get("difficulty")
         language = options.get("language", "vi")
 
+        with self.session_factory() as session:
+            record = session.get(JDGenerationJob, job_id)
+            existing_jd = record.normalized_jd if record else None
+            existing_analysis = record.analysis if record else None
+            existing_blueprint = record.blueprint if record else None
+            partial = next((item for item in record.variants if item.variant_id == f"var_{job_id}_1"), None) if record else None
+            initial_pools = {
+                stage: [ScriptItem(**item) for item in (partial.stage_pools or {}).get(stage, [])]
+                for stage in ("warmup", "technical", "closing")
+            } if partial else None
+            completed_batches = set((record.request_payload or {}).get("completed_batches", [])) if record else set()
+
         try:
             # ----------------------------------------------------
             # STAGE 1: INGESTION (Progress 10%)
@@ -102,7 +123,9 @@ class JDWorkflowOrchestrator:
             self._persist_job_state(job_id, JDJobStatus.INGESTING, "Đang xử lý nội dung Job Description...", 10)
 
             normalized_jd: NormalizedJD
-            if source_type == JDSourceType.file.value:
+            if existing_jd:
+                normalized_jd = NormalizedJD(**{field.name: getattr(existing_jd, field.name) for field in fields(NormalizedJD)})
+            elif source_type == JDSourceType.file.value:
                 filename = input_data.get("filename", "uploaded_jd.txt")
                 content = input_data.get("content", b"")
                 normalized_jd = FileIngestionService.ingest_file(filename, content)
@@ -126,8 +149,9 @@ class JDWorkflowOrchestrator:
                     language=normalized_jd.language,
                     warnings=normalized_jd.warnings,
                 )
-                session.add(norm_rec)
-                session.commit()
+                if not existing_jd:
+                    session.add(norm_rec)
+                    session.commit()
 
             # ----------------------------------------------------
             # STAGE 2: NORMALIZED & CHECKSUM CHECK (Progress 25%)
@@ -138,7 +162,12 @@ class JDWorkflowOrchestrator:
             # STAGE 3: JD ANALYSIS (Progress 45%)
             # ----------------------------------------------------
             self._persist_job_state(job_id, JDJobStatus.ANALYZING, "Đang phân tích cấu trúc năng lực và bằng chứng từ JD...", 45)
-            analysis: JobAnalysis = await self.analyzer.analyze(normalized_jd)
+            if existing_analysis:
+                analysis_fields = {field.name: getattr(existing_analysis, field.name) for field in fields(JobAnalysis)}
+                analysis_fields["evidence"] = [JDEvidence(**item) for item in (existing_analysis.evidence or [])]
+                analysis = JobAnalysis(**analysis_fields)
+            else:
+                analysis = await self.analyzer.analyze(normalized_jd)
 
             # Persist Job Analysis with full V2 fields
             serialized_evidence = [
@@ -171,18 +200,24 @@ class JDWorkflowOrchestrator:
                     warnings=analysis.warnings,
                     generation_source=analysis.generation_source,
                 )
-                session.add(analysis_rec)
-                session.commit()
+                if not existing_analysis:
+                    session.add(analysis_rec)
+                    session.commit()
 
             # ----------------------------------------------------
             # STAGE 4: BLUEPRINT PLANNING (Progress 65%)
             # ----------------------------------------------------
             self._persist_job_state(job_id, JDJobStatus.PLANNING, "Đang lập Interview Blueprint theo 3 chặng phỏng vấn...", 65)
-            blueprint: InterviewBlueprint = InterviewPlannerService.build_blueprint(
-                analysis=analysis,
-                total_duration_minutes=duration_minutes,
-                target_difficulty=custom_difficulty,
-            )
+            if existing_blueprint:
+                blueprint_fields = {field.name: getattr(existing_blueprint, field.name) for field in fields(InterviewBlueprint) if field.name != "industry"}
+                blueprint_fields["sections"] = [BlueprintSection(**item) for item in existing_blueprint.sections]
+                blueprint = InterviewBlueprint(**blueprint_fields, industry=analysis.industry)
+            else:
+                blueprint: InterviewBlueprint = InterviewPlannerService.build_blueprint(
+                    analysis=analysis,
+                    total_duration_minutes=duration_minutes,
+                    target_difficulty=custom_difficulty,
+                )
 
             # Persist Blueprint
             with self.session_factory() as session:
@@ -206,14 +241,15 @@ class JDWorkflowOrchestrator:
                     ],
                     scoring_dimensions=blueprint.scoring_dimensions,
                 )
-                session.add(bp_rec)
-                session.commit()
+                if not existing_blueprint:
+                    session.add(bp_rec)
+                    session.commit()
 
             # ----------------------------------------------------
             # STAGE 5: QUESTION GENERATION & VARIANTS (Progress 85%)
             # ----------------------------------------------------
             self._persist_job_state(job_id, JDJobStatus.GENERATING, "Đang sinh các biến thể bộ đề phỏng vấn...", 85)
-            async def save_batch(variant_number: int, stage: str, pools: dict[str, list[ScriptItem]]) -> None:
+            async def save_batch(variant_number: int, stage: str, batch_index: int, pools: dict[str, list[ScriptItem]]) -> None:
                 variant_id = f"var_{job_id}_{variant_number}"
                 snapshot = {key: [QuestionAggregator.serialize_item(item) for item in items] for key, items in pools.items()}
                 count = sum(len(items) for items in pools.values())
@@ -224,6 +260,14 @@ class JDWorkflowOrchestrator:
                         session.add(record)
                     else:
                         record.stage_pools = snapshot
+                    job_record = session.get(JDGenerationJob, job_id)
+                    payload = dict(job_record.request_payload or {})
+                    batch_ids = set(payload.get("completed_batches", []))
+                    target = {"warmup": 5, "technical": 15, "closing": 5}[stage]
+                    if len(pools[stage]) >= min(target, (batch_index + 1) * 5):
+                        batch_ids.add(f"{stage}:{batch_index}")
+                    payload["completed_batches"] = sorted(batch_ids)
+                    job_record.request_payload = payload
                     session.commit()
                 progress = min(94, 85 + (variant_number - 1) * 4 + count * 4 // 25)
                 self._persist_job_state(job_id, JDJobStatus.GENERATING, f"Bien the {variant_number}: {stage} ({count}/25 cau)", progress)
@@ -242,6 +286,8 @@ class JDWorkflowOrchestrator:
                 num_variants=1,
                 on_batch=save_batch,
                 on_rate_limit=report_rate_limit,
+                initial_pools=initial_pools,
+                completed_batches=completed_batches,
             )
 
             # ----------------------------------------------------
@@ -370,6 +416,8 @@ class JDWorkflowOrchestrator:
 
             return result_payload
 
+        except GroqRateLimited:
+            raise
         except Exception as exc:
             logger.exception("JD generation failed for job %s", job_id)
             with self.session_factory() as session:

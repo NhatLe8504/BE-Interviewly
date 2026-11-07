@@ -5,6 +5,7 @@ import logging
 import re
 from typing import Any
 import httpx
+from ...infrastructure.queue.groq_limiter import GroqRateLimited, cooldown, reconcile, reserve
 
 from ...domain.errors import DomainValidationError
 from ...domain.jd_interview import (
@@ -89,13 +90,17 @@ class JDAnalyzerService:
         }
 
         async with httpx.AsyncClient(timeout=35.0) as client:
+            await reserve(self.model, system_prompt + user_prompt, payload["max_tokens"])
             resp = await client.post(
                 f"{self.base_url}/chat/completions",
                 headers=headers,
                 json=payload,
             )
+            if resp.status_code == 429:
+                raise await cooldown(self.model, resp.headers, resp.text)
             resp.raise_for_status()
             data = resp.json()
+            await reconcile(self.model, system_prompt + user_prompt, payload["max_tokens"], data.get("usage") or {})
             content = data["choices"][0]["message"]["content"]
             return _extract_json_from_llm(content)
 
@@ -317,6 +322,8 @@ class JDAnalyzerService:
                         warnings=warnings,
                         generation_source="llm",
                     )
+            except GroqRateLimited:
+                raise
             except Exception as exc:
                 last_error = exc
                 logger.warning("LLM analysis attempt %d failed: %s", attempt + 1, exc)

@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import dataclasses
 
-import asyncio
 import base64
 import logging
 from datetime import datetime, timedelta, timezone
@@ -11,6 +10,8 @@ import uuid
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, status
 from sqlalchemy import text
+from ....infrastructure.queue.jd_bullmq import enqueue_jd_job
+from ....infrastructure.queue.groq_limiter import GroqRateLimited
 from sqlalchemy.orm import Session
 
 from ....application.container import ServiceContainer
@@ -76,6 +77,7 @@ def _init_job(session: Session, user_id: int, source_type: str, checksum: str, r
         JDJobStatus.PENDING.value, JDJobStatus.INGESTING.value, JDJobStatus.NORMALIZED.value,
         JDJobStatus.ANALYZING.value, JDJobStatus.PLANNING.value, JDJobStatus.GENERATING.value,
         JDJobStatus.VALIDATING.value, JDJobStatus.RETRYING.value,
+        JDJobStatus.WAITING_RATE_LIMIT.value, JDJobStatus.PAUSED_QUOTA.value,
     ]
     active_jobs = (
         session.query(JDGenerationJob)
@@ -86,7 +88,7 @@ def _init_job(session: Session, user_id: int, source_type: str, checksum: str, r
     cutoff = datetime.now(timezone.utc) - timedelta(minutes=5)
     for active in active_jobs:
         updated_at = active.updated_at or active.created_at
-        if active.job_id in _running_jobs or (updated_at and updated_at.replace(tzinfo=updated_at.tzinfo or timezone.utc) >= cutoff):
+        if updated_at and updated_at.replace(tzinfo=updated_at.tzinfo or timezone.utc) >= cutoff:
             raise HTTPException(status_code=409, detail=f"Một bộ đề đang được chuẩn bị. Theo dõi tại /practice/new?job_id={active.job_id}")
     job_id = f"jd_{uuid.uuid4().hex[:12]}"
     job = JDGenerationJob(
@@ -106,62 +108,49 @@ def _init_job(session: Session, user_id: int, source_type: str, checksum: str, r
     return job_id
 
 
-_running_jobs: dict[str, asyncio.Task] = {}
+async def schedule_jd_job(container: ServiceContainer, job_id: str) -> None:
+    await enqueue_jd_job(job_id)
 
 
-def schedule_jd_job(container: ServiceContainer, job_id: str) -> None:
-    if job_id in _running_jobs:
+async def process_jd_job(container: ServiceContainer, job_id: str) -> None:
+    orchestrator = _get_or_create_orchestrator(container)
+    with container.session_factory() as session:
+        job = session.get(JDGenerationJob, job_id)
+        if job is None or job.status == JDJobStatus.COMPLETED.value:
+            return
+        payload = job.request_payload
+        user_id, source_type = job.user_id, job.source_type
+    if not payload:
         return
-
-    async def run() -> None:
-        orchestrator = _get_or_create_orchestrator(container)
+    lock_connection = None
+    try:
+        engine = container.session_factory.kw["bind"]
+        if engine.dialect.name == "postgresql":
+            lock_connection = engine.connect()
+            locked = lock_connection.execute(
+                text("SELECT pg_try_advisory_lock(hashtext(:job_id))"), {"job_id": job_id}
+            ).scalar()
+            if not locked:
+                return
         with container.session_factory() as session:
             job = session.get(JDGenerationJob, job_id)
             if job is None or job.status == JDJobStatus.COMPLETED.value:
                 return
-            payload = job.request_payload
-            user_id, source_type = job.user_id, job.source_type
-        if not payload:
-            return
-        lock_connection = None
-        try:
-            engine = container.session_factory.kw["bind"]
-            if engine.dialect.name == "postgresql":
-                lock_connection = engine.connect()
-                locked = lock_connection.execute(
-                    text("SELECT pg_try_advisory_lock(hashtext(:job_id))"), {"job_id": job_id}
-                ).scalar()
-                if not locked:
-                    return
-            with container.session_factory() as session:
-                job = session.get(JDGenerationJob, job_id)
-                if job is None or job.status == JDJobStatus.COMPLETED.value:
-                    return
-                for child in (job.script, job.blueprint, job.analysis, job.normalized_jd):
-                    if child is not None:
-                        session.delete(child)
-                for var in job.variants:
-                    session.delete(var)
-                job.status = JDJobStatus.PENDING.value
-                job.stage = "INITIALIZED"
-                job.progress_pct = 5
-                session.commit()
-            input_data = payload["input_data"]
-            if source_type == JDSourceType.file.value:
-                input_data = {**input_data, "content": base64.b64decode(input_data["content_base64"])}
-                del input_data["content_base64"]
-            await orchestrator.execute_pipeline(job_id, user_id, source_type, input_data, payload["options"])
-        except Exception:
-            logger.exception("JD job %s could not start; rolling back", job_id)
-            orchestrator._persist_job_state(job_id, JDJobStatus.FAILED, "Tạo bộ đề thất bại; có thể thử lại.", 0)
-        finally:
-            if lock_connection is not None:
-                lock_connection.execute(text("SELECT pg_advisory_unlock(hashtext(:job_id))"), {"job_id": job_id})
-                lock_connection.close()
+        input_data = payload["input_data"]
+        if source_type == JDSourceType.file.value:
+            input_data = {**input_data, "content": base64.b64decode(input_data["content_base64"])}
+            del input_data["content_base64"]
+        await orchestrator.execute_pipeline(job_id, user_id, source_type, input_data, payload["options"])
+    except GroqRateLimited:
+        raise
+    except Exception:
+        logger.exception("JD job %s could not start; rolling back", job_id)
+        orchestrator._persist_job_state(job_id, JDJobStatus.FAILED, "Tạo bộ đề thất bại; có thể thử lại.", 0)
+    finally:
+        if lock_connection is not None:
+            lock_connection.execute(text("SELECT pg_advisory_unlock(hashtext(:job_id))"), {"job_id": job_id})
+            lock_connection.close()
 
-    task = asyncio.create_task(run())
-    _running_jobs[job_id] = task
-    task.add_done_callback(lambda done: (_running_jobs.pop(job_id, None), done.exception() if not done.cancelled() else None))
 
 
 @router.post("/text", response_model=JDJobStatusOut, status_code=status.HTTP_202_ACCEPTED)
@@ -174,7 +163,7 @@ async def submit_jd_text(
     request_payload = {"input_data": {"text": payload.text}, "options": {"duration_minutes": payload.duration_minutes, "difficulty": payload.difficulty, "language": payload.language}}
     job_id = _init_job(session, user_id, JDSourceType.text.value,
                        NormalizedJD.calculate_checksum(payload.text), request_payload, is_public=payload.is_public)
-    schedule_jd_job(container, job_id)
+    await schedule_jd_job(container, job_id)
 
     return JDJobStatusOut(
         job_id=job_id,
@@ -194,7 +183,7 @@ async def submit_jd_url(
     request_payload = {"input_data": {"url": payload.url}, "options": {"duration_minutes": payload.duration_minutes, "difficulty": payload.difficulty, "language": payload.language}}
     job_id = _init_job(session, user_id, JDSourceType.url.value,
                        NormalizedJD.calculate_checksum(payload.url), request_payload, is_public=payload.is_public)
-    schedule_jd_job(container, job_id)
+    await schedule_jd_job(container, job_id)
 
     return JDJobStatusOut(
         job_id=job_id,
@@ -226,7 +215,7 @@ async def submit_jd_file(
     }
     job_id = _init_job(session, user_id, JDSourceType.file.value,
                        NormalizedJD.calculate_checksum(content.hex()), request_payload, is_public=is_public)
-    schedule_jd_job(container, job_id)
+    await schedule_jd_job(container, job_id)
 
     return JDJobStatusOut(
         job_id=job_id,

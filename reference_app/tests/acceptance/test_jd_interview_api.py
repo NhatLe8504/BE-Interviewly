@@ -178,9 +178,10 @@ def test_jd_pipeline_rolls_back_incomplete_job(client) -> None:
     result = asyncio.run(orchestrator.execute_pipeline(job_id, user_id, "text", {"text": "too short"}))
     assert result == {}
     with session_factory() as session:
-        assert session.get(JDGenerationJob, job_id) is None
-    assert orchestrator.queue_manager.get_job_state(job_id) is None
-    assert client.get(f"/api/v1/interviews/from-jd/jobs/{job_id}/status", headers=headers).status_code == 404
+        record = session.get(JDGenerationJob, job_id)
+        assert record is not None
+        assert record.status == JDJobStatus.FAILED.value
+    assert client.get(f"/api/v1/interviews/from-jd/jobs/{job_id}/status", headers=headers).status_code == 200
 
 
 def test_jd_completion_notification_is_owned_and_acknowledged(client) -> None:
