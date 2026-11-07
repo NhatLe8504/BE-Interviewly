@@ -53,6 +53,7 @@ class BillingCycle(str, enum.Enum):
     free = "free"
     weekly = "weekly"
     monthly = "monthly"
+    quarterly = "quarterly"
     yearly = "yearly"
 
 
