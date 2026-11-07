@@ -29,7 +29,7 @@ from .schemas import CompetencyBatchOutputSchema, JDStagePoolOutputSchema
 
 logger = logging.getLogger(__name__)
 
-JD_POOL_TARGETS = {"warmup": 4, "technical": 15, "closing": 4}
+JD_POOL_TARGETS = {"warmup": 5, "technical": 15, "closing": 5}
 JD_BATCH_SIZE = 4
 
 
