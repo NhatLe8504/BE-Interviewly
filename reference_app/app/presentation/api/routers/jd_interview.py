@@ -57,8 +57,10 @@ def _get_or_create_orchestrator(container: ServiceContainer):
         import os
         api_key = os.environ.get("GROQ_API_KEY", "") or os.environ.get("OPENAI_API_KEY", "")
 
-    analyzer = JDAnalyzerService(api_key=api_key)
-    generator = ParallelQuestionGenerator(api_key=api_key)
+    import os
+    model = os.environ.get("GROQ_MODEL", "openai/gpt-oss-20b")
+    analyzer = JDAnalyzerService(api_key=api_key, model=model)
+    generator = ParallelQuestionGenerator(api_key=api_key, model=model)
     queue_mgr = JDQueueManager(redis_client=container.redis_client)
 
     orchestrator = JDWorkflowOrchestrator(

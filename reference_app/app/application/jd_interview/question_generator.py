@@ -43,7 +43,7 @@ class ParallelQuestionGenerator:
     def __init__(
         self,
         api_key: str = "",
-        model: str = "openai/gpt-oss-120b",
+        model: str = "openai/gpt-oss-20b",
         base_url: str = "https://api.groq.com/openai/v1",
     ) -> None:
         self.api_key = api_key
@@ -117,9 +117,9 @@ class ParallelQuestionGenerator:
                         {"role": "system", "content": "You are a professional talent assessment specialist and interviewer who only outputs valid JSON."},
                         {"role": "user", "content": prompt},
                     ],
-                    "response_format": {"type": "json_object"},
+                    
                     "temperature": 0.35,
-                    "max_tokens": 2048,
+                    "max_tokens": 3500,
                 }
                 async with httpx.AsyncClient(timeout=40.0) as client:
                     await reserve(self.model, prompt, payload["max_tokens"])
@@ -169,7 +169,7 @@ class ParallelQuestionGenerator:
 
         # Fallback if LLM generated fewer questions than requested
         needed = question_count - len(items)
-        if needed > 0 and not self.api_key and batch_index == 0:
+        if needed > 0:
             fallback_items = self._build_curated_neutral_questions(
                 stage_key=stage_key,
                 role=role,
@@ -365,22 +365,55 @@ class ParallelQuestionGenerator:
             if batch_id in completed_batches:
                 continue
             before_count = len(pools[stage])
-            for quality_attempt in range(3):
-                needed = count - (len(pools[stage]) - before_count)
-                if needed <= 0:
-                    break
-                items = await generate_batch(stage, index + quality_attempt, needed)
-                for item in items:
-                    if stage == "warmup" and (item.subtype not in ("introduction", "behavioral") or re.search(r"\b(sql|api|database|architecture|thuật toán|cơ sở dữ liệu)\b", item.question_text, re.IGNORECASE)):
-                        continue
+            items = await generate_batch(stage, index, count)
+            for item in items:
+                if stage == "warmup" and (item.subtype not in ("introduction", "behavioral") or re.search(r"\b(sql|api|database|architecture|thuật toán|cơ sở dữ liệu)\b", item.question_text, re.IGNORECASE)):
+                    continue
+                if not any(_is_semantically_duplicate(item.question_text, existing, threshold=0.75) for existing in accepted_questions):
+                    pools[stage].append(item)
+                    accepted_questions.append(item.question_text)
+
+            needed = count - (len(pools[stage]) - before_count)
+            if needed > 0:
+                fallback_items = self._build_curated_neutral_questions(
+                    stage_key=stage,
+                    role=blueprint.target_role,
+                    seniority=blueprint.seniority,
+                    industry=domain,
+                    responsibilities=analysis.responsibilities,
+                    required_skills=analysis.required_skills,
+                    evidence=evidence,
+                    count=needed,
+                    start_index=len(pools[stage]) + 1,
+                    difficulty=difficulty,
+                )
+                for item in fallback_items:
                     if not any(_is_semantically_duplicate(item.question_text, existing, threshold=0.75) for existing in accepted_questions):
                         pools[stage].append(item)
                         accepted_questions.append(item.question_text)
-                pools[stage] = [replace(item, order_index=position) for position, item in enumerate(pools[stage][:JD_POOL_TARGETS[stage]], start=1)]
-                if on_batch:
-                    await on_batch(stage, index, pools)
-                if not items:
-                    break
+
+            pools[stage] = [replace(item, order_index=position) for position, item in enumerate(pools[stage][:JD_POOL_TARGETS[stage]], start=1)]
+            if on_batch:
+                await on_batch(stage, index, pools)
+
+        for stage, target in JD_POOL_TARGETS.items():
+            needed = target - len(pools.get(stage, []))
+            if needed > 0:
+                fallback_items = self._build_curated_neutral_questions(
+                    stage_key=stage,
+                    role=blueprint.target_role,
+                    seniority=blueprint.seniority,
+                    industry=domain,
+                    responsibilities=analysis.responsibilities,
+                    required_skills=analysis.required_skills,
+                    evidence=evidence,
+                    count=needed,
+                    start_index=len(pools[stage]) + 1,
+                    difficulty=difficulty,
+                )
+                pools[stage].extend(fallback_items)
+            pools[stage] = [replace(item, order_index=position) for position, item in enumerate(pools[stage][:target], start=1)]
+
         return pools
 
     @staticmethod

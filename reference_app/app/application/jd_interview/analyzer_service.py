@@ -60,7 +60,7 @@ class JDAnalyzerService:
     def __init__(
         self,
         api_key: str = "",
-        model: str = "openai/gpt-oss-120b",
+        model: str = "openai/gpt-oss-20b",
         base_url: str = "https://api.groq.com/openai/v1",
     ) -> None:
         self.api_key = api_key
@@ -81,10 +81,9 @@ class JDAnalyzerService:
         payload = {
             "model": self.model,
             "messages": [
-                {"role": "system", "content": system_prompt},
+                {"role": "system", "content": system_prompt + " Respond with a valid JSON object."},
                 {"role": "user", "content": user_prompt},
             ],
-            "response_format": {"type": "json_object"},
             "temperature": 0.1,
             "max_tokens": 2048,
         }
