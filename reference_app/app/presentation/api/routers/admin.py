@@ -1248,6 +1248,9 @@ def admin_create_plan(
     session: Any = Depends(get_session),
     container: ServiceContainer = Depends(get_container),
 ) -> SubscriptionPlanAdminOut:
+    existing = session.query(SubscriptionPlan).filter(func.lower(SubscriptionPlan.plan_name) == func.lower(data.plan_name.strip())).first()
+    if existing:
+        raise HTTPException(status_code=409, detail=f"Tên gói cước '{data.plan_name}' đã tồn tại")
     cycle_enum = BillingCycle(data.billing_cycle)
     new_plan = SubscriptionPlan(
         plan_name=data.plan_name,
@@ -1265,7 +1268,7 @@ def admin_create_plan(
         user_id=admin_id,
         table_name="subscription_plans",
         record_id=new_plan.plan_id,
-        action="create",
+        action="insert",
         new_value={"plan_name": new_plan.plan_name, "price": float(new_plan.price)},
     )
 
@@ -1569,7 +1572,8 @@ def admin_get_system_health(
     import os
     from datetime import datetime, timezone
     from ....infrastructure.redis_client import check_redis
-    from ....config import AUDIO_STORAGE_DIR
+    from ....config import get_audio_storage_dir
+    AUDIO_STORAGE_DIR = str(get_audio_storage_dir().resolve())
 
     audio_mb = 0.0
     try:
@@ -1585,7 +1589,8 @@ def admin_get_system_health(
 
     redis_ok = False
     try:
-        redis_ok = check_redis(container.redis_client)
+        raw_redis = check_redis(container.redis_client)
+        redis_ok = str(raw_redis).lower() in ("up", "ok", "true", "ready") if raw_redis else False
     except Exception:
         pass
 
@@ -1936,7 +1941,7 @@ def admin_trigger_crawler(
         user_id=admin_id,
         table_name="job_sources",
         record_id=1,
-        action="trigger_crawl",
+        action="update",
         new_value={"source_id": source_id, "triggered_sources": len(sources)},
     )
     return {
