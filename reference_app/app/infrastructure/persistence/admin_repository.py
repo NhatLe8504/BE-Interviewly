@@ -275,11 +275,25 @@ class SqlAlchemyAdminRepository:
         old_value: dict | None = None,
         new_value: dict | None = None,
     ) -> None:
+        # Normalize action to match AuditAction enum ('insert', 'update', 'delete')
+        act_raw = action.lower() if isinstance(action, str) else getattr(action, "value", str(action)).lower()
+        if act_raw in ("create", "add", "post"):
+            normalized_action = AuditAction.insert
+        elif act_raw in ("trigger_crawl", "trigger", "sync", "patch", "toggle"):
+            normalized_action = AuditAction.update
+        elif act_raw in ("remove", "destroy"):
+            normalized_action = AuditAction.delete
+        else:
+            try:
+                normalized_action = AuditAction(act_raw)
+            except ValueError:
+                normalized_action = AuditAction.update
+
         log = AuditLog(
             user_id=user_id,
             table_name=table_name,
             record_id=record_id,
-            action=AuditAction(action),
+            action=normalized_action,
             old_value=old_value,
             new_value=new_value,
         )
