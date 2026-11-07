@@ -832,7 +832,7 @@ def start_interview_from_jd_job(
         job_record.analysis.seniority if (job_record.analysis and job_record.analysis.seniority != "unknown")
         else (bp_rec.seniority if bp_rec and bp_rec.seniority != "unknown" else "junior")
     )
-    seniority_val = seniority_raw if seniority_raw in ("intern", "fresher", "junior", "mid", "senior", "lead") else "junior"
+    seniority_val = "senior" if seniority_raw == "lead" else (seniority_raw if seniority_raw in ("intern", "fresher", "junior", "mid", "senior") else "junior")
 
     orm_session = OrmInterviewSession(
         candidate_id=effective_user_id,
