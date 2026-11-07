@@ -36,6 +36,7 @@ services:
     environment:
       DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-interviewly}:${POSTGRES_PASSWORD:-interviewly}@db:5432/${POSTGRES_DB:-interviewly}
       REDIS_URL: redis://redis:6379/0
+      JD_EMBED_WORKER: "false"
       GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
       GOOGLE_CLIENT_SECRET: ${GOOGLE_CLIENT_SECRET:-}
       SENDGRID_API_KEY: ${SENDGRID_API_KEY:-}
@@ -50,7 +51,7 @@ services:
       GROQ_MODEL: ${GROQ_MODEL:-openai/gpt-oss-120b}
       GROQ_BASE_URL: ${GROQ_BASE_URL:-https://api.groq.com/openai/v1}
       JD_GROQ_RPM: ${JD_GROQ_RPM:-20}
-      JD_GROQ_TPM: ${JD_GROQ_TPM:-30000}
+      JD_GROQ_TPM: ${JD_GROQ_TPM:-8000}
       JD_GROQ_RPD: ${JD_GROQ_RPD:-500}
       JEV_API_KEY: ${JEV_API_KEY:-}
       JEV_API_URL: ${JEV_API_URL:-https://api.typesafe.ai/v1/systemone}
@@ -79,7 +80,7 @@ services:
       GROQ_MODEL: ${GROQ_MODEL:-openai/gpt-oss-120b}
       GROQ_BASE_URL: ${GROQ_BASE_URL:-https://api.groq.com/openai/v1}
       JD_GROQ_RPM: ${JD_GROQ_RPM:-20}
-      JD_GROQ_TPM: ${JD_GROQ_TPM:-30000}
+      JD_GROQ_TPM: ${JD_GROQ_TPM:-8000}
       JD_GROQ_RPD: ${JD_GROQ_RPD:-500}
       JD_WORKER_CONCURRENCY: ${JD_WORKER_CONCURRENCY:-2}
       SERPER_API_KEY: ${SERPER_API_KEY:-}

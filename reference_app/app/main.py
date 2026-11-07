@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
+import os
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -127,12 +129,16 @@ async def lifespan(app: FastAPI):
     cleanup_task = asyncio.create_task(_periodic_audio_cleanup())
     jd_worker_instance = None
     jd_worker_task = None
-    try:
+    if os.environ.get("JD_EMBED_WORKER", "true").lower() in ("true", "1", "yes"):
         from .jd_worker import create_jd_worker
         jd_worker_instance = create_jd_worker(container)
         jd_worker_task = asyncio.create_task(jd_worker_instance.run())
-    except Exception:
-        pass
+
+        def report_worker_failure(task: asyncio.Task) -> None:
+            if not task.cancelled() and task.exception():
+                logging.getLogger(__name__).error("JD BullMQ worker stopped", exc_info=task.exception())
+
+        jd_worker_task.add_done_callback(report_worker_failure)
     try:
         yield
     finally:

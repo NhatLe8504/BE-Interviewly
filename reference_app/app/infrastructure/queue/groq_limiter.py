@@ -46,7 +46,9 @@ def _keys(model: str) -> list[str]:
 async def reserve(model: str, prompt: str, max_output_tokens: int) -> None:
     # The upper-bound reservation prevents concurrent workers from oversubscribing TPM.
     tpm_limit = int(os.environ.get("JD_GROQ_TPM", "8000"))
-    estimated_tokens = min(tpm_limit, math.ceil(len(prompt) / 2.5) + max_output_tokens)
+    estimated_tokens = math.ceil(len(prompt) / 2.5) + max_output_tokens
+    if estimated_tokens > tpm_limit:
+        raise ValueError("JD_GROQ_TPM is smaller than one estimated request; adjust budget or prompt")
     client = from_url(os.environ.get("REDIS_URL", "redis://localhost:6379/0"))
     try:
         wait_ms = await client.eval(
