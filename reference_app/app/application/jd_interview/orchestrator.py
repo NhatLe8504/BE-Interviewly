@@ -233,7 +233,7 @@ class JDWorkflowOrchestrator:
                 blueprint=blueprint,
                 analysis=analysis,
                 language=language,
-                num_variants=2,
+                num_variants=1,
                 on_batch=save_batch,
             )
 

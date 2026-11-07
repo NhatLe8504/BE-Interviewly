@@ -631,7 +631,7 @@ async def review_and_update_jd_context(
         blueprint=blueprint,
         analysis=domain_analysis,
         language="vi",
-        num_variants=2,
+        num_variants=1,
     )
 
     # Delete old variants and scripts
