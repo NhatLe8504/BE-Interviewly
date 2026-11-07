@@ -33,6 +33,10 @@ JD_POOL_TARGETS = {"warmup": 5, "technical": 15, "closing": 5}
 JD_BATCH_SIZE = 5
 
 
+class JDQuestionRateLimited(RuntimeError):
+    pass
+
+
 def _is_semantically_duplicate(q1: str, q2: str, threshold: float = 0.9) -> bool:
     norm1 = re.sub(r"[^\w\s]", "", q1.lower()).strip()
     norm2 = re.sub(r"[^\w\s]", "", q2.lower()).strip()
@@ -70,6 +74,7 @@ class ParallelQuestionGenerator:
         batch_index: int = 0,
         variant_index: int = 0,
         previous_questions: list[str] | None = None,
+        on_rate_limit: Callable[[str, int], Awaitable[None]] | None = None,
     ) -> list[ScriptItem]:
         subtypes = {
             "warmup": ["introduction", "behavioral"],
@@ -121,17 +126,22 @@ class ParallelQuestionGenerator:
                     "max_tokens": 4096,
                 }
                 async with httpx.AsyncClient(timeout=40.0) as client:
-                    for attempt in range(5):
+                    for attempt in range(2):
                         resp = await client.post(f"{self.base_url}/chat/completions", headers=headers, json=payload)
-                        if resp.status_code != 429 or attempt == 4:
+                        if resp.status_code != 429:
                             break
                         retry_after = resp.headers.get("Retry-After", "")
                         retry_match = re.search(r"try again in\s+([\d.]+)s", resp.text, re.IGNORECASE)
                         try:
                             delay = float(retry_after)
                         except ValueError:
-                            delay = float(retry_match.group(1)) if retry_match else 5 * (attempt + 1)
-                        await asyncio.sleep(min(90, max(1, delay + 1)))
+                            delay = float(retry_match.group(1)) if retry_match else 5
+                        if attempt == 1 or delay > 20:
+                            raise JDQuestionRateLimited("AI đang giới hạn lượt gọi (429). Các câu đã tạo được giữ lại; vui lòng thử lại sau.")
+                        wait_seconds = max(1, delay + 1)
+                        if on_rate_limit:
+                            await on_rate_limit(stage_key, int(wait_seconds))
+                        await asyncio.sleep(wait_seconds)
                     resp.raise_for_status()
                     data = resp.json()
                     content = data["choices"][0]["message"]["content"]
@@ -167,6 +177,8 @@ class ParallelQuestionGenerator:
                                     source="generated",
                                 )
                             )
+            except JDQuestionRateLimited:
+                raise
             except Exception as exc:
                 logger.warning("Stage pool generation failed for %s: %s", stage_key, exc)
 
@@ -333,6 +345,7 @@ class ParallelQuestionGenerator:
         difficulty_offset: int = 0,
         on_batch: Callable[[str, dict[str, list[ScriptItem]]], Awaitable[None]] | None = None,
         previous_questions: list[str] | None = None,
+        on_rate_limit: Callable[[str, int], Awaitable[None]] | None = None,
     ) -> dict[str, list[ScriptItem]]:
         evidence = [{"id": ev.id, "quote": ev.quote, "section": ev.section} for ev in analysis.evidence]
         accepted_questions = list(previous_questions or [])
@@ -352,6 +365,7 @@ class ParallelQuestionGenerator:
                     language=language, batch_index=batch_index,
                     variant_index=1 if difficulty_offset else 0,
                     previous_questions=accepted_questions,
+                    on_rate_limit=on_rate_limit,
                 )
 
         batches = [
@@ -392,6 +406,7 @@ class ParallelQuestionGenerator:
         language: str = "vi",
         num_variants: int = 1,
         on_batch: Callable[[int, str, dict[str, list[ScriptItem]]], Awaitable[None]] | None = None,
+        on_rate_limit: Callable[[str, int], Awaitable[None]] | None = None,
     ) -> list[JDScriptVariantV2]:
         """Sinh các biến thể bộ đề độc lập, có thể chọn lọc."""
         # Variant 1: standard blueprint difficulty
@@ -399,7 +414,7 @@ class ParallelQuestionGenerator:
             if on_batch:
                 await on_batch(1, stage, pools)
 
-        pools_v1 = await self.generate_stage_pools(blueprint, analysis, language=language, difficulty_offset=0, on_batch=report_first)
+        pools_v1 = await self.generate_stage_pools(blueprint, analysis, language=language, difficulty_offset=0, on_batch=report_first, on_rate_limit=on_rate_limit)
         v1_passed, v1_warnings, v1_score = QualityGateValidator.validate_pools(pools_v1, analysis)
         v1_passed = self._validate_pool_size(pools_v1, v1_warnings) and v1_passed
 

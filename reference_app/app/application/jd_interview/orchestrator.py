@@ -228,6 +228,12 @@ class JDWorkflowOrchestrator:
                 progress = min(94, 85 + (variant_number - 1) * 4 + count * 4 // 25)
                 self._persist_job_state(job_id, JDJobStatus.GENERATING, f"Bien the {variant_number}: {stage} ({count}/25 cau)", progress)
 
+            async def report_rate_limit(stage: str, wait_seconds: int) -> None:
+                with self.session_factory() as session:
+                    record = session.get(JDGenerationJob, job_id)
+                    progress = record.progress_pct if record else 85
+                self._persist_job_state(job_id, JDJobStatus.GENERATING, f"AI giới hạn tốc độ ở chặng {stage}; chờ {wait_seconds}s rồi thử lại...", progress)
+
             variants: list[JDScriptVariantV2] = await self.question_generator.generate_script_variants(
                 job_id=job_id,
                 blueprint=blueprint,
@@ -235,6 +241,7 @@ class JDWorkflowOrchestrator:
                 language=language,
                 num_variants=1,
                 on_batch=save_batch,
+                on_rate_limit=report_rate_limit,
             )
 
             # ----------------------------------------------------
@@ -365,5 +372,8 @@ class JDWorkflowOrchestrator:
 
         except Exception as exc:
             logger.exception("JD generation failed for job %s", job_id)
-            self._persist_job_state(job_id, JDJobStatus.FAILED, "Không thể hoàn tất bộ đề; các câu đã sinh được giữ lại.", 0, error_message=str(exc))
+            with self.session_factory() as session:
+                record = session.get(JDGenerationJob, job_id)
+                progress = record.progress_pct if record else 0
+            self._persist_job_state(job_id, JDJobStatus.FAILED, "Không thể hoàn tất bộ đề; các câu đã sinh được giữ lại.", progress, error_message=str(exc))
             return {}

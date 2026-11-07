@@ -5,6 +5,7 @@ import dataclasses
 import asyncio
 import base64
 import logging
+from datetime import datetime, timedelta, timezone
 from typing import Any
 import uuid
 
@@ -71,6 +72,22 @@ def _get_or_create_orchestrator(container: ServiceContainer):
 
 
 def _init_job(session: Session, user_id: int, source_type: str, checksum: str, request_payload: dict[str, Any], is_public: bool = False) -> str:
+    active_statuses = [
+        JDJobStatus.PENDING.value, JDJobStatus.INGESTING.value, JDJobStatus.NORMALIZED.value,
+        JDJobStatus.ANALYZING.value, JDJobStatus.PLANNING.value, JDJobStatus.GENERATING.value,
+        JDJobStatus.VALIDATING.value, JDJobStatus.RETRYING.value,
+    ]
+    active_jobs = (
+        session.query(JDGenerationJob)
+        .filter(JDGenerationJob.user_id == user_id, JDGenerationJob.status.in_(active_statuses))
+        .order_by(JDGenerationJob.created_at.desc())
+        .all()
+    )
+    cutoff = datetime.now(timezone.utc) - timedelta(minutes=5)
+    for active in active_jobs:
+        updated_at = active.updated_at or active.created_at
+        if active.job_id in _running_jobs or (updated_at and updated_at.replace(tzinfo=updated_at.tzinfo or timezone.utc) >= cutoff):
+            raise HTTPException(status_code=409, detail=f"Một bộ đề đang được chuẩn bị. Theo dõi tại /practice/new?job_id={active.job_id}")
     job_id = f"jd_{uuid.uuid4().hex[:12]}"
     job = JDGenerationJob(
         job_id=job_id,
