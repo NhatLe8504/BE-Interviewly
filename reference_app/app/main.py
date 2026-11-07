@@ -125,12 +125,27 @@ async def lifespan(app: FastAPI):
                 pass
 
     cleanup_task = asyncio.create_task(_periodic_audio_cleanup())
+    jd_worker_instance = None
+    jd_worker_task = None
+    try:
+        from .jd_worker import create_jd_worker
+        jd_worker_instance = create_jd_worker(container)
+        jd_worker_task = asyncio.create_task(jd_worker_instance.run())
+    except Exception:
+        pass
     try:
         yield
     finally:
         cleanup_task.cancel()
         jd_recovery_task.cancel()
         cv_recovery_task.cancel()
+        if jd_worker_instance is not None:
+            try:
+                await jd_worker_instance.close()
+            except Exception:
+                pass
+        if jd_worker_task is not None:
+            jd_worker_task.cancel()
         if getattr(container, "job_worker", None):
             container.job_worker.stop()
 

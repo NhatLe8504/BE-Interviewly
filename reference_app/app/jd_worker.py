@@ -18,9 +18,7 @@ logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 
-async def main() -> None:
-    services = build_services()
-
+def create_jd_worker(services) -> Worker:
     async def process(job, token) -> None:
         job_id = job.data["job_id"]
         try:
@@ -46,10 +44,15 @@ async def main() -> None:
                 f"AI đang giới hạn lượt gọi; tự tiếp tục sau {delay}s", progress,
             )
 
+    return Worker(QUEUE_NAME, process, {"connection": connection_options(), "concurrency": 2, "autorun": False})
+
+
+async def main() -> None:
+    services = build_services()
     queue = Queue(QUEUE_NAME, {"connection": connection_options()})
     await queue.setGlobalConcurrency(int(os.environ.get("JD_WORKER_CONCURRENCY", "2")))
     await queue.close()
-    worker = Worker(QUEUE_NAME, process, {"connection": connection_options(), "concurrency": 2, "autorun": False})
+    worker = create_jd_worker(services)
     try:
         await worker.run()
     finally:

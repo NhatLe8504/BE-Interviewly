@@ -119,7 +119,7 @@ class ParallelQuestionGenerator:
                     ],
                     "response_format": {"type": "json_object"},
                     "temperature": 0.35,
-                    "max_tokens": 4096,
+                    "max_tokens": 2048,
                 }
                 async with httpx.AsyncClient(timeout=40.0) as client:
                     await reserve(self.model, prompt, payload["max_tokens"])
