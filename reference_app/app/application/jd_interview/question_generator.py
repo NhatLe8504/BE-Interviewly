@@ -137,7 +137,7 @@ class ParallelQuestionGenerator:
                         except ValueError:
                             delay = float(retry_match.group(1)) if retry_match else 5
                         if attempt == 1 or delay > 20:
-                            raise JDQuestionRateLimited("AI đang giới hạn lượt gọi (429). Các câu đã tạo được giữ lại; vui lòng thử lại sau.")
+                            raise JDQuestionRateLimited("AI đang giới hạn lượt gọi (429); chưa thể sinh tiếp. Câu đã tạo (nếu có) vẫn được giữ lại.")
                         wait_seconds = max(1, delay + 1)
                         if on_rate_limit:
                             await on_rate_limit(stage_key, int(wait_seconds))

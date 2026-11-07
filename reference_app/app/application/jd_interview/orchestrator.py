@@ -375,5 +375,8 @@ class JDWorkflowOrchestrator:
             with self.session_factory() as session:
                 record = session.get(JDGenerationJob, job_id)
                 progress = record.progress_pct if record else 0
-            self._persist_job_state(job_id, JDJobStatus.FAILED, "Không thể hoàn tất bộ đề; các câu đã sinh được giữ lại.", progress, error_message=str(exc))
+                if record:
+                    record.request_payload = None
+                    session.commit()
+            self._persist_job_state(job_id, JDJobStatus.FAILED, "Không thể hoàn tất bộ đề. Xem lỗi chi tiết và thử lại sau.", progress, error_message=str(exc))
             return {}

@@ -64,6 +64,7 @@ async def lifespan(app: FastAPI):
         export_openapi(app)
     except Exception:
         pass
+    from datetime import datetime, timedelta, timezone
     from .domain.jd_interview import JDJobStatus
     from .infrastructure.persistence.models.jd_interview import JDGenerationJob
     from .presentation.api.routers.jd_interview import schedule_jd_job
@@ -73,7 +74,13 @@ async def lifespan(app: FastAPI):
                 with container.session_factory() as session:
                     pending_jd_ids = list(session.query(JDGenerationJob.job_id).filter(
                         JDGenerationJob.request_payload.is_not(None),
-                        JDGenerationJob.status != JDJobStatus.COMPLETED.value,
+                        JDGenerationJob.status.in_([
+                            JDJobStatus.PENDING.value, JDJobStatus.INGESTING.value,
+                            JDJobStatus.NORMALIZED.value, JDJobStatus.ANALYZING.value,
+                            JDJobStatus.PLANNING.value, JDJobStatus.GENERATING.value,
+                            JDJobStatus.VALIDATING.value, JDJobStatus.RETRYING.value,
+                        ]),
+                        JDGenerationJob.updated_at >= datetime.now(timezone.utc) - timedelta(minutes=5),
                     ).all())
                 for (job_id,) in pending_jd_ids:
                     schedule_jd_job(container, job_id)
