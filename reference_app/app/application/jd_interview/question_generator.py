@@ -336,6 +336,7 @@ class ParallelQuestionGenerator:
     ) -> dict[str, list[ScriptItem]]:
         evidence = [{"id": ev.id, "quote": ev.quote, "section": ev.section} for ev in analysis.evidence]
         accepted_questions = list(previous_questions or [])
+        semaphore = asyncio.Semaphore(1)
         difficulty = max(1, min(5, blueprint.target_difficulty + difficulty_offset))
         domain = analysis.professional_domain or analysis.industry or "Chuyên môn"
 
