@@ -695,3 +695,74 @@ def test_start_session_validates_turn_budget_and_question_ids(client) -> None:
                              headers=owner_headers, json=auto_config)
     assert first.status_code == second.status_code == 200
     assert first.json()["all_questions"] != second.json()["all_questions"]
+
+def test_sixty_minute_jd_setup_samples_from_pool_in_three_modes(client) -> None:
+    owner_headers, owner_id = auth_headers(client)
+    job_id = f"jd_{uuid.uuid4().hex[:12]}"
+    variant_id = f"var_{uuid.uuid4().hex[:10]}"
+    from app.infrastructure.persistence.models.jd_interview import (
+        JDGenerationJob, JobAnalysisRecord, JDScriptVariantRecord, JDSessionSnapshotRecord,
+    )
+    from app.infrastructure.persistence.models.session_plan import InterviewSessionConfig
+
+    pools = {
+        stage: [
+            {"order_index": index, "question_text": f"{stage} JD question {index}?", "expected_signals": [stage]}
+            for index in range(1, size + 1)
+        ]
+        for stage, size in (("warmup", 5), ("technical", 15), ("closing", 5))
+    }
+    with client.app.state.services.session_factory() as session:
+        session.add(JDGenerationJob(
+            job_id=job_id, user_id=owner_id, source_type="text", checksum="sixty_minute_setup",
+            status="COMPLETED", stage="COMPLETED", progress_pct=100, schema_version=2, is_public=False,
+        ))
+        session.add(JobAnalysisRecord(
+            job_id=job_id, job_title="Backend Engineer", seniority="junior",
+            responsibilities=["Build APIs"], required_skills=["Python"], industry="Banking",
+            domain_confidence=0.9, confidence_score=0.9, analysis_status="validated", warnings=[],
+        ))
+        session.add(JDScriptVariantRecord(
+            job_id=job_id, variant_id=variant_id, schema_version=2, context_version=1,
+            status="validated", stage_pools=pools, quality_score=0.9,
+        ))
+        session.commit()
+
+    response = client.post(
+        f"/api/v1/interviews/from-jd/jobs/{job_id}/start-session",
+        headers=owner_headers,
+        json={
+            "duration_minutes": 60, "variant_id": variant_id,
+            "selected_stages": ["warmup", "technical", "closing"],
+            "stage_configs": [
+                {"stage_key": "warmup", "source_mode": "manual", "max_turns": 3, "selected_question_ids": [1, 3, 5]},
+                {"stage_key": "technical", "source_mode": "mixed", "max_turns": 12, "selected_question_ids": [2, 7]},
+                {"stage_key": "closing", "source_mode": "auto_random", "max_turns": 3},
+            ],
+        },
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["total_questions"] == 18
+    assert response.json()["estimated_minutes"] == 60
+    with client.app.state.services.session_factory() as session:
+        session_id = response.json()["session_id"]
+        snapshot = session.query(JDSessionSnapshotRecord).filter_by(session_id=session_id).one()
+        by_stage = {stage: [item for item in snapshot.stage_items if item["stage"] == stage]
+                    for stage in pools}
+        assert {stage: len(items) for stage, items in by_stage.items()} == {
+            "warmup": 3, "technical": 12, "closing": 3,
+        }
+        assert [item["question"] for item in by_stage["warmup"]] == [
+            pools["warmup"][index - 1]["question_text"] for index in (1, 3, 5)
+        ]
+        assert {"jd-technical-2", "jd-technical-7"}.issubset(
+            {item["id"] for item in by_stage["technical"]}
+        )
+        for stage, items in by_stage.items():
+            assert {item["question"] for item in items}.issubset(
+                {question["question_text"] for question in pools[stage]}
+            )
+        configs = session.query(InterviewSessionConfig).filter_by(session_id=session_id).all()
+        assert {config.stage_key: config.max_turns for config in configs} == {
+            "warmup": 3, "technical": 12, "closing": 3,
+        }

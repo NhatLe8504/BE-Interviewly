@@ -61,6 +61,7 @@ class JDStartSessionIn(BaseModel):
     variant_id: str | None = Field(default=None, description="Mã biến thể bộ đề muốn sử dụng")
     selected_stages: list[str] | None = Field(default=None, description="Danh sách các chặng đã chọn (warmup, technical, closing)")
     stage_configs: list[dict[str, Any]] | None = None
+    duration_minutes: int | None = Field(default=None, ge=15, le=90)
     planned_question_ids: list[str] | None = Field(default=None, description="Danh sách câu hỏi dự kiến hỏi trong phiên")
 
 

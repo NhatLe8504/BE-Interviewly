@@ -875,6 +875,10 @@ def start_interview_from_jd_job(
     import random
     import secrets
 
+    duration_minutes = payload.duration_minutes or (bp_rec.total_duration_minutes if bp_rec else 45)
+    stage_weight = {"warmup": 1, "technical": 4, "closing": 1}
+    selected_weight = sum(stage_weight[stage] for stage in selected_stages)
+
     selection_seed = secrets.randbits(63)
     rng = random.Random(selection_seed)
     planned_q_ids_by_stage: dict[str, list[str]] = {}
@@ -884,10 +888,24 @@ def start_interview_from_jd_job(
         pool_for_stage: list[dict[str, Any]] = list(chosen_variant.stage_pools.get(stage_key, []))
         cfg = stage_cfg_map.get(stage_key, {})
 
-        # Default budgets: warmup=2, technical=6, closing=1
-        default_max = 2 if stage_key == "warmup" else (6 if stage_key == "technical" else 1)
-        max_turns = int(cfg.get("max_turns") or default_max)
+        stage_minutes = duration_minutes * stage_weight[stage_key] / selected_weight
+        default_max = max(1, int(stage_minutes * 0.3 + 0.5))
+        max_turns = int(cfg.get("max_turns") or min(default_max, len(pool_for_stage)))
+        if max_turns < 1 or max_turns > default_max or max_turns > len(pool_for_stage):
+            raise HTTPException(status_code=400, detail=f"Chặng {stage_key} cần từ 1 đến {min(default_max, len(pool_for_stage))} câu cho thời lượng này.")
+        source_mode = cfg.get("source_mode", "auto_random")
+        if source_mode not in ("auto_random", "manual", "mixed"):
+            raise HTTPException(status_code=400, detail=f"Nguồn câu hỏi không hợp lệ: {source_mode}")
         selected_q_ids = [x for x in (cfg.get("selected_question_ids") or []) if x is not None]
+        if len({str(value).strip() for value in selected_q_ids}) != len(selected_q_ids):
+            raise HTTPException(status_code=400, detail=f"Chặng {stage_key} có câu hỏi tự chọn bị trùng.")
+
+        if source_mode == "mixed" and len(selected_q_ids) >= max_turns:
+            raise HTTPException(status_code=400, detail=f"Chặng {stage_key} cần chừa ít nhất một câu bốc ngẫu nhiên.")
+        if source_mode == "mixed" and not selected_q_ids:
+            raise HTTPException(status_code=400, detail=f"Chặng {stage_key} cần ít nhất một câu tự chọn.")
+        if source_mode == "auto_random":
+            selected_q_ids = []
 
         planned_questions: list[dict[str, Any]] = []
         if selected_q_ids:
@@ -921,17 +939,21 @@ def start_interview_from_jd_job(
                     )
                 matched_questions.append(matched_item)
 
+            if source_mode == "manual" and len(matched_questions) != max_turns:
+                raise HTTPException(status_code=400, detail=f"Chặng {stage_key} cần chọn đúng {max_turns} câu từ kho JD.")
             planned_questions = matched_questions
-            if cfg.get("source_mode") == "mixed":
+            if source_mode == "mixed":
                 selected_positions = {id(question) for question in matched_questions}
                 remaining = [question for question in pool_for_stage if id(question) not in selected_positions]
                 planned_questions.extend(rng.sample(remaining, min(max_turns - len(matched_questions), len(remaining))))
         else:
+            if source_mode == "manual":
+                raise HTTPException(status_code=400, detail=f"Chặng {stage_key} cần chọn đúng {max_turns} câu từ kho JD.")
             planned_questions = rng.sample(pool_for_stage, min(max_turns, len(pool_for_stage)))
 
         stage_planned_ids = []
         for idx, q in enumerate(planned_questions):
-            q_id = str(q.get("id") or f"jd-{stage_key}-{idx+1}")
+            q_id = str(q.get("id") or f"jd-{stage_key}-{q.get('order_index') or idx+1}")
             stage_planned_ids.append(q_id)
             chosen_stage_items.append({
                 "id": q_id,
@@ -953,10 +975,10 @@ def start_interview_from_jd_job(
             session_id=orm_session.session_id,
             stage_key=stage_key,
             stage_order=selected_stages.index(stage_key) + 1,
-            source_mode=cfg.get("source_mode", "auto_random"),
+            source_mode=source_mode,
             min_turns=int(cfg.get("min_turns") or 1),
             max_turns=max_turns,
-            selected_question_ids=cfg.get("selected_question_ids") or stage_planned_ids,
+            selected_question_ids=stage_planned_ids,
             difficulty_filter=cfg.get("difficulty_filter"),
         ))
 
@@ -1012,6 +1034,6 @@ def start_interview_from_jd_job(
         "is_custom_jd": is_custom_jd,
         "focus_areas": bp_rec.competencies if bp_rec else [],
         "total_questions": len(chosen_stage_items),
-        "estimated_minutes": bp_rec.total_duration_minutes if bp_rec else 45,
+        "estimated_minutes": duration_minutes,
         "all_questions": [item["question"] for item in chosen_stage_items],
     }
