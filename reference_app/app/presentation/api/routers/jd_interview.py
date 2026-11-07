@@ -136,12 +136,7 @@ def schedule_jd_job(container: ServiceContainer, job_id: str) -> None:
             await orchestrator.execute_pipeline(job_id, user_id, source_type, input_data, payload["options"])
         except Exception:
             logger.exception("JD job %s could not start; rolling back", job_id)
-            with container.session_factory() as session:
-                job = session.get(JDGenerationJob, job_id)
-                if job is not None and job.status != JDJobStatus.COMPLETED.value:
-                    session.delete(job)
-                    session.commit()
-            orchestrator.queue_manager.remove_job(job_id)
+            orchestrator._persist_job_state(job_id, JDJobStatus.FAILED, "Tạo bộ đề thất bại; có thể thử lại.", 0)
         finally:
             if lock_connection is not None:
                 lock_connection.execute(text("SELECT pg_advisory_unlock(hashtext(:job_id))"), {"job_id": job_id})
@@ -431,7 +426,7 @@ def get_job_status(
 
     orchestrator = _get_or_create_orchestrator(container)
     queue_state = orchestrator.queue_manager.get_job_state(job_id)
-    if queue_state and job_record.status not in (JDJobStatus.COMPLETED.value, "needs_review", "FAILED"):
+    if queue_state and not job_record.variants and job_record.status not in (JDJobStatus.COMPLETED.value, "needs_review", "FAILED"):
         res = queue_state.get("result")
         return JDJobStatusOut(
             job_id=job_id,
@@ -446,7 +441,7 @@ def get_job_status(
     result = None
     all_warnings: list[str] = []
 
-    if job_record.status in (JDJobStatus.COMPLETED.value, "needs_review"):
+    if job_record.status in (JDJobStatus.COMPLETED.value, "needs_review") or job_record.variants:
         script_rec = session.query(InterviewScriptRecord).filter_by(job_id=job_id).first()
         bp_rec = session.query(InterviewBlueprintRecord).filter_by(job_id=job_id).first()
         variant_recs = session.query(JDScriptVariantRecord).filter_by(job_id=job_id).all()
@@ -487,9 +482,9 @@ def get_job_status(
                 "skills": skills,
                 "is_custom_jd": is_custom_jd,
                 "focus_areas": bp_rec.competencies if bp_rec else [],
-                "total_questions": script_rec.total_questions if script_rec else 0,
+                "total_questions": script_rec.total_questions if script_rec else sum(len(items) for items in (selected_variant.stage_pools or {}).values()) if selected_variant else 0,
                 "estimated_minutes": script_rec.estimated_minutes if script_rec else 45,
-                "questions": script_rec.items if script_rec else [],
+                "questions": script_rec.items if script_rec else [question for stage in ("warmup", "technical", "closing") for question in (selected_variant.stage_pools or {}).get(stage, [])] if selected_variant else [],
                 "warnings": all_warnings,
                 "selected_variant_id": job_record.selected_variant_id,
                 "schema_version": getattr(job_record, "schema_version", 1),

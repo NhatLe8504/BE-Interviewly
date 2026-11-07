@@ -213,12 +213,28 @@ class JDWorkflowOrchestrator:
             # STAGE 5: QUESTION GENERATION & VARIANTS (Progress 85%)
             # ----------------------------------------------------
             self._persist_job_state(job_id, JDJobStatus.GENERATING, "Đang sinh các biến thể bộ đề phỏng vấn...", 85)
+            async def save_batch(variant_number: int, stage: str, pools: dict[str, list[ScriptItem]]) -> None:
+                variant_id = f"var_{job_id}_{variant_number}"
+                snapshot = {key: [QuestionAggregator.serialize_item(item) for item in items] for key, items in pools.items()}
+                count = sum(len(items) for items in pools.values())
+                with self.session_factory() as session:
+                    record = session.query(JDScriptVariantRecord).filter_by(variant_id=variant_id).first()
+                    if record is None:
+                        record = JDScriptVariantRecord(job_id=job_id, variant_id=variant_id, schema_version=2, context_version=1, status="draft", quality_score=0, warnings=[], stage_pools=snapshot)
+                        session.add(record)
+                    else:
+                        record.stage_pools = snapshot
+                    session.commit()
+                progress = min(94, 85 + (variant_number - 1) * 4 + count * 4 // 25)
+                self._persist_job_state(job_id, JDJobStatus.GENERATING, f"Bien the {variant_number}: {stage} ({count}/25 cau)", progress)
+
             variants: list[JDScriptVariantV2] = await self.question_generator.generate_script_variants(
                 job_id=job_id,
                 blueprint=blueprint,
                 analysis=analysis,
                 language=language,
                 num_variants=2,
+                on_batch=save_batch,
             )
 
             # ----------------------------------------------------
@@ -237,6 +253,10 @@ class JDWorkflowOrchestrator:
             # Persist all variants
             with self.session_factory() as session:
                 for var in variants:
+                    partial = session.query(JDScriptVariantRecord).filter_by(variant_id=f"var_{job_id}_{1 if var is variants[0] else 2}").first()
+                    if partial is not None:
+                        session.delete(partial)
+                        session.flush()
                     var_rec = JDScriptVariantRecord(
                         job_id=job_id,
                         variant_id=var.variant_id,
@@ -270,6 +290,7 @@ class JDWorkflowOrchestrator:
                     )
                     session.add(script_rec)
 
+                session.query(JDScriptVariantRecord).filter(JDScriptVariantRecord.job_id == job_id, JDScriptVariantRecord.variant_id.like(f"var_{job_id}_%")).delete(synchronize_session=False)
                 session.commit()
 
             # ----------------------------------------------------
@@ -342,12 +363,7 @@ class JDWorkflowOrchestrator:
 
             return result_payload
 
-        except Exception:
-            logger.exception("JD generation rolled back for job %s", job_id)
-            with self.session_factory() as session:
-                job_rec = session.get(JDGenerationJob, job_id)
-                if job_rec and job_rec.status != JDJobStatus.COMPLETED.value:
-                    session.delete(job_rec)
-                    session.commit()
-            self.queue_manager.remove_job(job_id)
+        except Exception as exc:
+            logger.exception("JD generation failed for job %s", job_id)
+            self._persist_job_state(job_id, JDJobStatus.FAILED, "Không thể hoàn tất bộ đề; các câu đã sinh được giữ lại.", 0, error_message=str(exc))
             return {}

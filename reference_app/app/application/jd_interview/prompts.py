@@ -86,7 +86,10 @@ def build_stage_pool_question_prompt(
             "Chặng Khởi động (Warm-up / Mở đầu): "
             "Thiết kế các câu hỏi mở đầu nhằm tạo tâm lý thoải mái, tìm hiểu tổng quan background, "
             "kinh nghiệm làm việc gần đây và lý do ứng tuyển vị trí này. "
-            "Subtype là 'introduction'. KHÔNG hỏi câu hỏi hóc búa hay chuyên sâu ở chặng này."
+            "Gồm 5 góc hỏi khác nhau: chào hỏi/giới thiệu, động lực ứng tuyển, kinh nghiệm liên quan ở mức tổng quan, "
+            "cách hợp tác với đồng đội và một tình huống hành vi nhẹ trong quá khứ. "
+            "Subtype introduction hoặc behavioral; behavioral chỉ hỏi cách ứng xử, không hỏi giải pháp kỹ thuật. "
+            "TUYỆT ĐỐI KHÔNG hỏi công cụ, kiến trúc, SQL, quy trình kỹ thuật hay kiến thức chuyên môn sâu ở chặng này."
         ),
         "technical": (
             f"Chặng Chuyên môn (Technical / Core Competency): "

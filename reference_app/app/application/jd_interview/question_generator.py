@@ -5,7 +5,7 @@ from dataclasses import replace
 import difflib
 import logging
 import re
-from typing import Any
+from typing import Any, Awaitable, Callable
 import uuid
 from datetime import datetime, timezone
 import httpx
@@ -69,9 +69,10 @@ class ParallelQuestionGenerator:
         language: str,
         batch_index: int = 0,
         variant_index: int = 0,
+        previous_questions: list[str] | None = None,
     ) -> list[ScriptItem]:
         subtypes = {
-            "warmup": ["introduction"],
+            "warmup": ["introduction", "behavioral"],
             "technical": ["domain_knowledge", "scenario", "behavioral"],
             "closing": ["closing"],
         }.get(stage_key, ["domain_knowledge"])
@@ -93,8 +94,15 @@ class ParallelQuestionGenerator:
         )
 
         focus_items = responsibilities + required_skills + domain_knowledge
-        focus = focus_items[(batch_index + variant_index) % len(focus_items)] if focus_items else role
+        if stage_key == "warmup":
+            focus = ("self-introduction, motivation and career path" if batch_index == 0 else "team collaboration and a gentle past behavioral example")
+        elif stage_key == "closing":
+            focus = "expectations, reflection and candidate questions"
+        else:
+            focus = focus_items[(batch_index + variant_index) % len(focus_items)] if focus_items else role
         prompt += f"\nBatch {batch_index + 1}, variant {variant_index + 1}. Focus on: {focus}. Produce distinct questions, not rephrasings of generic introductions or closings."
+        if previous_questions:
+            prompt += "\nAlready accepted questions; do not repeat their intent or paraphrase them:\n" + "\n".join(f"- {question}" for question in previous_questions[-45:])
         items: list[ScriptItem] = []
         if self.api_key:
             try:
@@ -323,9 +331,11 @@ class ParallelQuestionGenerator:
         analysis: JobAnalysis,
         language: str = "vi",
         difficulty_offset: int = 0,
+        on_batch: Callable[[str, dict[str, list[ScriptItem]]], Awaitable[None]] | None = None,
+        previous_questions: list[str] | None = None,
     ) -> dict[str, list[ScriptItem]]:
         evidence = [{"id": ev.id, "quote": ev.quote, "section": ev.section} for ev in analysis.evidence]
-        semaphore = asyncio.Semaphore(1)
+        accepted_questions = list(previous_questions or [])
         difficulty = max(1, min(5, blueprint.target_difficulty + difficulty_offset))
         domain = analysis.professional_domain or analysis.industry or "Chuyên môn"
 
@@ -340,6 +350,7 @@ class ParallelQuestionGenerator:
                     constraints=analysis.constraints + [f"Employer sector (context only): {analysis.industry}"],
                     language=language, batch_index=batch_index,
                     variant_index=1 if difficulty_offset else 0,
+                    previous_questions=accepted_questions,
                 )
 
         batches = [
@@ -347,13 +358,18 @@ class ParallelQuestionGenerator:
             for stage, target in JD_POOL_TARGETS.items()
             for index in range((target + JD_BATCH_SIZE - 1) // JD_BATCH_SIZE)
         ]
-        results = await asyncio.gather(*(generate_batch(stage, index, count) for stage, index, count in batches))
         pools: dict[str, list[ScriptItem]] = {stage: [] for stage in JD_POOL_TARGETS}
-        for (stage, _, _), items in zip(batches, results):
-            pools[stage].extend(items)
-        for stage in JD_POOL_TARGETS:
-            unique = QuestionAggregator.deduplicate_items(pools[stage])[:JD_POOL_TARGETS[stage]]
-            pools[stage] = [replace(item, order_index=index) for index, item in enumerate(unique, start=1)]
+        for stage, index, count in batches:
+            items = await generate_batch(stage, index, count)
+            for item in items:
+                if stage == "warmup" and (item.subtype not in ("introduction", "behavioral") or re.search(r"\b(sql|api|database|architecture|thuật toán|cơ sở dữ liệu)\b", item.question_text, re.IGNORECASE)):
+                    continue
+                if not any(_is_semantically_duplicate(item.question_text, existing, threshold=0.75) for existing in accepted_questions):
+                    pools[stage].append(item)
+                    accepted_questions.append(item.question_text)
+            pools[stage] = [replace(item, order_index=position) for position, item in enumerate(pools[stage][:JD_POOL_TARGETS[stage]], start=1)]
+            if on_batch:
+                await on_batch(stage, pools)
         return pools
 
     @staticmethod
@@ -374,10 +390,15 @@ class ParallelQuestionGenerator:
         analysis: JobAnalysis,
         language: str = "vi",
         num_variants: int = 2,
+        on_batch: Callable[[int, str, dict[str, list[ScriptItem]]], Awaitable[None]] | None = None,
     ) -> list[JDScriptVariantV2]:
         """Sinh các biến thể bộ đề độc lập, có thể chọn lọc."""
         # Variant 1: standard blueprint difficulty
-        pools_v1 = await self.generate_stage_pools(blueprint, analysis, language=language, difficulty_offset=0)
+        async def report_first(stage: str, pools: dict[str, list[ScriptItem]]) -> None:
+            if on_batch:
+                await on_batch(1, stage, pools)
+
+        pools_v1 = await self.generate_stage_pools(blueprint, analysis, language=language, difficulty_offset=0, on_batch=report_first)
         v1_passed, v1_warnings, v1_score = QualityGateValidator.validate_pools(pools_v1, analysis)
         v1_passed = self._validate_pool_size(pools_v1, v1_warnings) and v1_passed
 
@@ -401,7 +422,12 @@ class ParallelQuestionGenerator:
         # Variant 2 if requested and JD has enough detail
         if num_variants >= 2 and (len(analysis.required_skills) >= 2 or len(analysis.responsibilities) >= 3):
             # Variant 2 with slightly different focus or depth
-            pools_v2 = await self.generate_stage_pools(blueprint, analysis, language=language, difficulty_offset=1 if blueprint.target_difficulty < 5 else -1)
+            async def report_second(stage: str, pools: dict[str, list[ScriptItem]]) -> None:
+                if on_batch:
+                    await on_batch(2, stage, pools)
+
+            previous = [item.question_text for items in pools_v1.values() for item in items]
+            pools_v2 = await self.generate_stage_pools(blueprint, analysis, language=language, difficulty_offset=1 if blueprint.target_difficulty < 5 else -1, on_batch=report_second, previous_questions=previous)
             v2_passed, v2_warnings, v2_score = QualityGateValidator.validate_pools(pools_v2, analysis)
             v2_passed = self._validate_pool_size(pools_v2, v2_warnings) and v2_passed
 
