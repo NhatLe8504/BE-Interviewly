@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 from typing import AsyncIterator
 import httpx
@@ -19,6 +20,8 @@ VOXELLE_VOICES = {
     "voxelle:kimoanh": "kimoanh",
     "voxelle:tiendat": "tiendat",
 }
+
+VOXELLE_MALE_VOICES = {"quangminh", "giahuy", "huuduc", "tiendat"}
 
 
 class VoxelleTTSAdapter(TTSPort):
@@ -61,6 +64,10 @@ class VoxelleTTSAdapter(TTSPort):
             return clean.replace("voxelle:", "")
         return clean
 
+    def resolve_fallback_edge_voice(self, voice: str) -> str:
+        voice_id = self.resolve_voice_id(voice)
+        return "vi-VN-NamMinhNeural" if voice_id in VOXELLE_MALE_VOICES else "vi-VN-HoaiMyNeural"
+
     async def synthesize_stream(
         self, text: str, voice: str = "voxelle:quangminh", pitch: str = "+0Hz",
     ) -> AsyncIterator[bytes | TTSFallbackNotice]:
@@ -77,6 +84,7 @@ class VoxelleTTSAdapter(TTSPort):
             return
 
         voice_id = self.resolve_voice_id(voice)
+        fallback_voice = self.resolve_fallback_edge_voice(voice)
         cache_key = (cleaned, voice_id)
 
         # Kiểm tra in-memory cache
@@ -84,7 +92,7 @@ class VoxelleTTSAdapter(TTSPort):
             yield self._cache[cache_key]
             return
 
-        # Gọi tới Local Voxelle TTS service
+        # Gọi tới Local Voxelle TTS service (thử lại 1 lần nếu worker vừa trả rỗng/lỗi tạm thời)
         url = f"{self.base_url}/synthesize"
         payload = {
             "text": cleaned,
@@ -92,45 +100,58 @@ class VoxelleTTSAdapter(TTSPort):
             "format": "mp3",
         }
 
-        chunks_collected: list[bytes] = []
-        try:
-            async with httpx.AsyncClient(timeout=self.timeout) as client:
-                async with client.stream("POST", url, json=payload) as response:
-                    if response.status_code != 200:
-                        err_body = await response.aread()
-                        logger.warning(
-                            "Voxelle TTS trả về status %d: %s. Chuyển fallback sang EdgeTTS.",
-                            response.status_code,
-                            err_body[:200],
-                        )
-                        yield TTSFallbackNotice("backup")
-                        async for chunk in self.fallback.synthesize_stream(
-                            cleaned, voice="vi-VN-HoaiMyNeural", pitch=pitch,
-                        ):
-                            yield chunk
-                        return
+        last_reason = ""
+        for attempt in range(2):
+            chunks_collected: list[bytes] = []
+            yielded_any = False
+            try:
+                async with httpx.AsyncClient(timeout=self.timeout) as client:
+                    async with client.stream("POST", url, json=payload) as response:
+                        if response.status_code != 200:
+                            err_body = await response.aread()
+                            last_reason = f"status {response.status_code}: {err_body[:200]!r}"
+                            if attempt == 0:
+                                await asyncio.sleep(0.15)
+                                continue
+                            logger.warning(
+                                "Voxelle TTS trả về %s. Chuyển fallback sang EdgeTTS (%s).",
+                                last_reason,
+                                fallback_voice,
+                            )
+                            break
 
-                    async for raw_chunk in response.aiter_bytes():
-                        if raw_chunk:
-                            chunks_collected.append(raw_chunk)
-                            yield raw_chunk
+                        async for raw_chunk in response.aiter_bytes():
+                            if raw_chunk:
+                                chunks_collected.append(raw_chunk)
+                                yielded_any = True
+                                yield raw_chunk
 
-            if chunks_collected:
-                full_audio = b"".join(chunks_collected)
-                if len(self._cache) > 200:
-                    self._cache.clear()
-                self._cache[cache_key] = full_audio
-            else:
-                yield TTSFallbackNotice("backup")
-                async for chunk in self.fallback.synthesize_stream(
-                    cleaned, voice="vi-VN-HoaiMyNeural", pitch=pitch,
-                ):
-                    yield chunk
+                if chunks_collected:
+                    full_audio = b"".join(chunks_collected)
+                    if len(self._cache) > 200:
+                        self._cache.clear()
+                    self._cache[cache_key] = full_audio
+                    return
 
-        except Exception as exc:
-            logger.warning("Không kết nối được Voxelle TTS (%s). Chuyển fallback sang EdgeTTS.", exc)
-            yield TTSFallbackNotice("backup")
-            async for chunk in self.fallback.synthesize_stream(
-                cleaned, voice="vi-VN-HoaiMyNeural", pitch=pitch,
-            ):
-                yield chunk
+                last_reason = "empty audio response"
+                if attempt == 0:
+                    await asyncio.sleep(0.15)
+                    continue
+            except Exception as exc:
+                last_reason = str(exc)
+                if yielded_any:
+                    raise
+                if attempt == 0:
+                    await asyncio.sleep(0.15)
+                    continue
+                logger.warning(
+                    "Không kết nối được Voxelle TTS (%s). Chuyển fallback sang EdgeTTS (%s).",
+                    exc,
+                    fallback_voice,
+                )
+
+        yield TTSFallbackNotice("backup")
+        async for chunk in self.fallback.synthesize_stream(
+            cleaned, voice=fallback_voice, pitch=pitch,
+        ):
+            yield chunk

@@ -605,9 +605,18 @@ class VoiceInterviewOrchestrator:
             self._clear_tts_fallback_choice()
         self.voice = voice
 
+    def _backup_edge_voice(self) -> str:
+        lower = (self.voice or "").lower().strip()
+        if lower in {"voxelle:quangminh", "voxelle:giahuy", "voxelle:huuduc", "voxelle:tiendat"}:
+            return "vi-VN-NamMinhNeural"
+        if lower.startswith(("vieneu:", "voxelle:")):
+            return "vi-VN-HoaiMyNeural"
+        return self.voice
+
     def restore_tts_fallback_choice(self, phase: str | None) -> None:
         if not self._tts_user_browser_preference and (
-            phase == "browser" or (phase == "backup" and self.voice.startswith("vieneu:"))
+            phase == "browser"
+            or (phase == "backup" and (self.voice.startswith("vieneu:") or self.voice.startswith("voxelle:")))
         ):
             self._tts_locked_fallback = phase
 
@@ -629,17 +638,24 @@ class VoiceInterviewOrchestrator:
 
     def _start_tts_generation(self, generation_id: str) -> None:
         self._tts_generation_id = generation_id
-        self._tts_backup_active = self._tts_locked_fallback == "backup" and self.voice.startswith("vieneu:")
+        self._tts_backup_active = self._tts_locked_fallback == "backup" and (
+            self.voice.startswith("vieneu:") or self.voice.startswith("voxelle:")
+        )
         self._tts_browser_forced = self._tts_locked_fallback == "browser"
         self.browser_tts_fallback = self._tts_user_browser_preference or self._tts_browser_forced
         self._tts_fallback_notice_sent = False
         self._tts_attempted_synthesis = False
         self._tts_failed_this_turn = False
+        self._tts_succeeded_this_turn = False
 
     async def _finish_tts_generation(self, generation_id: str, *, finishing_session: bool = False) -> None:
         if generation_id != self._tts_generation_id or self.response_mode != "voice":
             return
-        if not self._tts_attempted_synthesis or not self._tts_failed_this_turn:
+        if (
+            not self._tts_attempted_synthesis
+            or not self._tts_failed_this_turn
+            or (self._tts_succeeded_this_turn and not self._tts_browser_forced)
+        ):
             self._tts_consecutive_failed_turns = 0
             if self._tts_consent_offer:
                 offered_generation, _ = self._tts_consent_offer
@@ -1986,8 +2002,9 @@ class VoiceInterviewOrchestrator:
 
         self._tts_attempted_synthesis = True
         chunks: list[bytes] = []
+        sentence_used_fallback = False
         try:
-            voice = "vi-VN-HoaiMyNeural" if self._tts_backup_active and self.voice.startswith("vieneu:") else self.voice
+            voice = self._backup_edge_voice() if self._tts_backup_active else self.voice
             if self._tts_backup_active and not self._tts_fallback_notice_sent:
                 self._tts_fallback_notice_sent = True
                 await notify("backup")
@@ -1995,9 +2012,9 @@ class VoiceInterviewOrchestrator:
                 if self.is_generation_cancelled(generation_id):
                     return None
                 if isinstance(chunk, TTSFallbackNotice):
+                    sentence_used_fallback = True
                     self._tts_failed_this_turn = True
                     if chunk.phase == "backup":
-                        self._tts_backup_active = True
                         self._tts_fallback_notice_sent = True
                     else:
                         self._tts_browser_forced = True
@@ -2021,6 +2038,8 @@ class VoiceInterviewOrchestrator:
             return None
 
         if chunks:
+            if not sentence_used_fallback and not self._tts_backup_active:
+                self._tts_succeeded_this_turn = True
             return b"".join(chunks)
         if not self.is_generation_cancelled(generation_id):
             self._tts_failed_this_turn = True
