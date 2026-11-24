@@ -289,29 +289,29 @@ def test_review_context_and_select_variant(client) -> None:
     )
     assert other_resp.status_code == 403
 
-    # 2. Owner reviews context -> 200
-    from app.domain.jd_interview import JDScriptVariantV2
+    # Confirming role updates metadata without enqueueing or replacing questions.
     from unittest.mock import AsyncMock
 
-    generated_variant = JDScriptVariantV2(
-        variant_id=f"var_review_{uuid.uuid4().hex[:8]}", job_id=job_id,
-        schema_version=2, context_version=1, status="validated",
-        stage_pools={"warmup": [{"question_text": "Giới thiệu bản thân?"}], "technical": [{"question_text": "Câu hỏi chuyên môn 1?"}, {"question_text": "Câu hỏi chuyên môn 2?"}, {"question_text": "Câu hỏi chuyên môn 3?"}], "closing": [{"question_text": "Bạn có câu hỏi gì không?"}]}, warnings=[], quality_score=0.9,
-    )
-    with patch(
-        "app.application.jd_interview.question_generator.ParallelQuestionGenerator.generate_script_variants",
-        new=AsyncMock(return_value=[generated_variant]),
-    ):
+    review_url = f"/api/v1/interviews/from-jd/jobs/{job_id}/review-context"
+    with patch("app.presentation.api.routers.jd_interview.schedule_jd_job", new=AsyncMock()) as enqueue:
         owner_resp = client.post(
-            f"/api/v1/interviews/from-jd/jobs/{job_id}/review-context",
-            headers=owner_headers,
+            review_url, headers=owner_headers,
             json={"role_title": "Chuyên viên Kế toán", "seniority": "mid", "industry": "Kế toán - Tài chính"},
         )
-    assert owner_resp.status_code == 200
-    data = owner_resp.json()
+        assert owner_resp.status_code == 200
+        assert owner_resp.json()["status"] == "COMPLETED"
+        assert client.post(review_url, headers=owner_headers, json={"role_title": "Chuyên viên Kế toán"}).status_code == 200
+        enqueue.assert_not_awaited()
+    data = client.get(f"/api/v1/interviews/from-jd/jobs/{job_id}/status", headers=owner_headers).json()
     assert data["result"]["role"] == "Chuyên viên Kế toán"
     assert data["result"]["seniority"] == "mid"
     assert data["result"]["industry"] == "Kế toán - Tài chính"
+    assert data["result"]["variants"][0]["variant_id"] == var1.variant_id
+    assert data["result"]["questions"][0]["question_text"] == "Giới thiệu bản thân?"
+    stream = client.get(f"/api/v1/interviews/from-jd/jobs/{job_id}/status/stream", headers=owner_headers)
+    assert stream.status_code == 200
+    assert '"status": "COMPLETED"' in stream.text
+    assert client.get(f"/api/v1/interviews/from-jd/jobs/{job_id}/status/stream").status_code == 401
 
     # 3. Select variant
     sel_resp = client.post(
@@ -339,6 +339,16 @@ def test_review_context_and_select_variant(client) -> None:
         assert snapshot.role_title == "Chuyên viên Kế toán"
         assert snapshot.domain == "Kế toán - Tài chính"
         assert len(snapshot.stage_items) > 0
+
+    with patch("app.presentation.api.routers.jd_interview.schedule_jd_job", new=AsyncMock()) as enqueue:
+        retry = client.post(review_url, headers=owner_headers, json={"role_title": "Vai trò mới"})
+        assert retry.status_code == 200
+        enqueue.assert_not_awaited()
+    with client.app.state.services.session_factory() as session:
+        old_job = session.get(JDGenerationJob, job_id)
+        assert old_job.analysis.job_title == "Vai trò mới"
+        assert old_job.selected_variant_id == data["result"]["variants"][0]["variant_id"]
+        assert len(old_job.variants) == 1
 
 
 def test_start_session_quality_gate_and_stage_configs(client) -> None:

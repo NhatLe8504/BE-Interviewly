@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from dataclasses import replace
 import difflib
+import json
+import time
 import logging
 import re
 from typing import Any, Awaitable, Callable
@@ -25,7 +27,7 @@ from ...domain.jd_interview import (
 )
 from .analyzer_service import _extract_json_from_llm
 from .prompts import build_stage_pool_question_prompt, build_competency_question_prompt
-from .schemas import CompetencyBatchOutputSchema, JDStagePoolOutputSchema
+from .schemas import CompetencyBatchOutputSchema, CompetencyQuestionSchema
 
 logger = logging.getLogger(__name__)
 
@@ -37,6 +39,41 @@ def _is_semantically_duplicate(q1: str, q2: str, threshold: float = 0.9) -> bool
     norm1 = re.sub(r"[^\w\s]", "", q1.lower()).strip()
     norm2 = re.sub(r"[^\w\s]", "", q2.lower()).strip()
     return difflib.SequenceMatcher(None, norm1, norm2).ratio() >= threshold
+
+
+class QuestionPersistenceError(RuntimeError):
+    pass
+
+
+class QuestionStreamParser:
+    def __init__(self) -> None:
+        self.buffer = ""
+        self.position = 0
+        self.started = False
+
+    def feed(self, chunk: str) -> list[dict[str, Any]]:
+        self.buffer += chunk
+        if not self.started:
+            match = re.search(r'"questions"\s*:\s*\[', self.buffer)
+            if match is None:
+                return []
+            self.position = match.end()
+            self.started = True
+        questions = []
+        while True:
+            while self.position < len(self.buffer) and self.buffer[self.position] in " \r\n\t,":
+                self.position += 1
+            if self.position >= len(self.buffer) or self.buffer[self.position] == "]":
+                break
+            try:
+                item, end = json.JSONDecoder().raw_decode(self.buffer, self.position)
+            except (json.JSONDecodeError, ValueError):
+                break
+            if not isinstance(item, dict):
+                break
+            questions.append(item)
+            self.position = end
+        return questions
 
 
 class ParallelQuestionGenerator:
@@ -71,6 +108,7 @@ class ParallelQuestionGenerator:
         variant_index: int = 0,
         previous_questions: list[str] | None = None,
         on_rate_limit: Callable[[str, int], Awaitable[None]] | None = None,
+        on_question: Callable[[ScriptItem], Awaitable[None]] | None = None,
     ) -> list[ScriptItem]:
         subtypes = {
             "warmup": ["introduction", "behavioral"],
@@ -121,48 +159,55 @@ class ParallelQuestionGenerator:
                     "temperature": 0.35,
                     "max_tokens": 3500,
                 }
+                started = time.monotonic()
                 async with httpx.AsyncClient(timeout=40.0) as client:
                     await reserve(self.model, prompt, payload["max_tokens"])
-                    resp = await client.post(f"{self.base_url}/chat/completions", headers=headers, json=payload)
-                    if resp.status_code == 429:
-                        raise await cooldown(self.model, resp.headers, resp.text)
-                    resp.raise_for_status()
-                    data = resp.json()
-                    await reconcile(self.model, prompt, payload["max_tokens"], data.get("usage") or {})
-                    content = data["choices"][0]["message"]["content"]
-                    parsed = _extract_json_from_llm(content)
-
-                    if parsed and "questions" in parsed:
-                        pool_schema = JDStagePoolOutputSchema(
-                            stage_key=stage_key,
-                            questions=parsed["questions"]
-                        )
-                        for idx, q in enumerate(pool_schema.questions):
-                            section_type = "technical"
-                            if stage_key == "warmup":
-                                section_type = "introduction"
-                            elif stage_key == "closing":
-                                section_type = "closing"
-
-                            items.append(
-                                ScriptItem(
-                                    order_index=idx + 1,
-                                    section_type=section_type,
-                                    competency_name=q.competency_name or role,
-                                    question_text=q.question_text,
-                                    rationale=q.rationale,
-                                    difficulty=q.difficulty or difficulty,
-                                    expected_signals=q.expected_signals or ["Ứng viên trình bày rõ ràng, có căn cứ thực tế."],
-                                    red_flags=q.red_flags or ["Ứng viên trả lời lan man, sai bản chất nghiệp vụ."],
-                                    sample_good_answer=q.sample_good_answer,
-                                    follow_up_probes=q.follow_up_probes,
-                                    stage_key=stage_key,
-                                    subtype=q.subtype or subtypes[0],
-                                    jd_evidence_ids=[ev_id for ev_id in q.jd_evidence_ids if ev_id in {ev["id"] for ev in evidence}],
-                                    source="generated",
-                                )
-                            )
-            except GroqRateLimited:
+                    payload["stream"] = True
+                    payload["stream_options"] = {"include_usage": True}
+                    parser = QuestionStreamParser()
+                    usage = {}
+                    async with client.stream("POST", f"{self.base_url}/chat/completions", headers=headers, json=payload) as resp:
+                        if resp.status_code == 429:
+                            raise await cooldown(self.model, resp.headers, (await resp.aread()).decode(errors="replace"))
+                        resp.raise_for_status()
+                        async for line in resp.aiter_lines():
+                            if not line.startswith("data: ") or line == "data: [DONE]":
+                                continue
+                            event = json.loads(line[6:])
+                            usage = event.get("usage") or usage
+                            for choice in event.get("choices") or []:
+                                for raw_question in parser.feed(choice.get("delta", {}).get("content") or ""):
+                                    try:
+                                        question = CompetencyQuestionSchema(**raw_question)
+                                        if not question.question_text.strip() or not question.rationale.strip():
+                                            continue
+                                    except Exception:
+                                        logger.warning("Invalid streamed JD question in %s batch %d", stage_key, batch_index)
+                                        continue
+                                    section_type = {"warmup": "introduction", "closing": "closing"}.get(stage_key, "technical")
+                                    item = ScriptItem(
+                                        order_index=len(items) + 1, section_type=section_type,
+                                        competency_name=question.competency_name or role,
+                                        question_text=question.question_text, rationale=question.rationale,
+                                        difficulty=question.difficulty or difficulty,
+                                        expected_signals=question.expected_signals or ["Ứng viên trình bày rõ ràng, có căn cứ thực tế."],
+                                        red_flags=question.red_flags or ["Ứng viên trả lời lan man, sai bản chất nghiệp vụ."],
+                                        sample_good_answer=question.sample_good_answer,
+                                        follow_up_probes=question.follow_up_probes, stage_key=stage_key,
+                                        subtype=question.subtype or subtypes[0],
+                                        jd_evidence_ids=[ev_id for ev_id in question.jd_evidence_ids if ev_id in {ev["id"] for ev in evidence}],
+                                        source="generated",
+                                    )
+                                    items.append(item)
+                                    if on_question:
+                                        try:
+                                            await on_question(item)
+                                        except Exception as exc:
+                                            raise QuestionPersistenceError("Could not persist a streamed JD question") from exc
+                    await reconcile(self.model, prompt, payload["max_tokens"], usage)
+                logger.info("JD batch %s:%d streamed %d questions in %.1fs", stage_key, batch_index,
+                            len(items), time.monotonic() - started)
+            except (GroqRateLimited, QuestionPersistenceError):
                 raise
             except Exception as exc:
                 logger.warning("Stage pool generation failed for %s: %s", stage_key, exc)
@@ -341,6 +386,20 @@ class ParallelQuestionGenerator:
         difficulty = max(1, min(5, blueprint.target_difficulty + difficulty_offset))
         domain = analysis.professional_domain or analysis.industry or "Chuyên môn"
 
+        async def accept_question(stage: str, batch_index: int, item: ScriptItem) -> None:
+            if len(pools[stage]) >= min(JD_POOL_TARGETS[stage], (batch_index + 1) * JD_BATCH_SIZE):
+                return
+            if stage == "warmup" and (item.subtype not in ("introduction", "behavioral") or re.search(
+                r"\b(sql|api|database|architecture|thuật toán|cơ sở dữ liệu)\b", item.question_text, re.IGNORECASE)):
+                return
+            if any(_is_semantically_duplicate(item.question_text, existing, threshold=0.75)
+                   for existing in accepted_questions):
+                return
+            pools[stage].append(replace(item, order_index=len(pools[stage]) + 1))
+            accepted_questions.append(item.question_text)
+            if on_batch:
+                await on_batch(stage, batch_index, pools)
+
         async def generate_batch(stage: str, batch_index: int, count: int) -> list[ScriptItem]:
             return await self._generate_stage_pool(
                 stage_key=stage, role=blueprint.target_role, seniority=blueprint.seniority,
@@ -353,6 +412,7 @@ class ParallelQuestionGenerator:
                     variant_index=1 if difficulty_offset else 0,
                     previous_questions=accepted_questions,
                     on_rate_limit=on_rate_limit,
+                on_question=lambda item: accept_question(stage, batch_index, item),
             )
 
         batches = [
@@ -365,7 +425,8 @@ class ParallelQuestionGenerator:
             if batch_id in completed_batches:
                 continue
             before_count = len(pools[stage])
-            items = await generate_batch(stage, index, count)
+            remaining = max(0, min(count, (index + 1) * JD_BATCH_SIZE - before_count))
+            items = await generate_batch(stage, index, remaining) if remaining else []
             for item in items:
                 if stage == "warmup" and (item.subtype not in ("introduction", "behavioral") or re.search(r"\b(sql|api|database|architecture|thuật toán|cơ sở dữ liệu)\b", item.question_text, re.IGNORECASE)):
                     continue
@@ -388,9 +449,7 @@ class ParallelQuestionGenerator:
                     difficulty=difficulty,
                 )
                 for item in fallback_items:
-                    if not any(_is_semantically_duplicate(item.question_text, existing, threshold=0.75) for existing in accepted_questions):
-                        pools[stage].append(item)
-                        accepted_questions.append(item.question_text)
+                    await accept_question(stage, index, item)
 
             pools[stage] = [replace(item, order_index=position) for position, item in enumerate(pools[stage][:JD_POOL_TARGETS[stage]], start=1)]
             if on_batch:
@@ -411,7 +470,8 @@ class ParallelQuestionGenerator:
                     start_index=len(pools[stage]) + 1,
                     difficulty=difficulty,
                 )
-                pools[stage].extend(fallback_items)
+                for item in fallback_items:
+                    await accept_question(stage, max(0, (target - 1) // JD_BATCH_SIZE), item)
             pools[stage] = [replace(item, order_index=position) for position, item in enumerate(pools[stage][:target], start=1)]
 
         return pools

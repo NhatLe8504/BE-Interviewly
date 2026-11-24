@@ -25,6 +25,10 @@ class JDJobStatusOut(BaseModel):
     status: str
     stage: str
     progress_pct: int
+    created_at: str | None = None
+    completed_questions: int = 0
+    total_questions: int = 25
+    partial_questions: list[dict[str, Any]] = Field(default_factory=list)
     result: dict[str, Any] | None = None
     error: str | None = None
     warnings: list[str] = Field(default_factory=list)

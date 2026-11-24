@@ -120,7 +120,7 @@ class JDWorkflowOrchestrator:
             # ----------------------------------------------------
             # STAGE 1: INGESTION (Progress 10%)
             # ----------------------------------------------------
-            self._persist_job_state(job_id, JDJobStatus.INGESTING, "Đang xử lý nội dung Job Description...", 10)
+            self._persist_job_state(job_id, JDJobStatus.INGESTING, "Đang xử lý nội dung Job Description...", 5)
 
             normalized_jd: NormalizedJD
             if existing_jd:
@@ -156,12 +156,12 @@ class JDWorkflowOrchestrator:
             # ----------------------------------------------------
             # STAGE 2: NORMALIZED & CHECKSUM CHECK (Progress 25%)
             # ----------------------------------------------------
-            self._persist_job_state(job_id, JDJobStatus.NORMALIZED, "Đã chuẩn hóa và kiểm tra checksum...", 25)
+            self._persist_job_state(job_id, JDJobStatus.NORMALIZED, "Đã chuẩn hóa và kiểm tra checksum...", 10)
 
             # ----------------------------------------------------
             # STAGE 3: JD ANALYSIS (Progress 45%)
             # ----------------------------------------------------
-            self._persist_job_state(job_id, JDJobStatus.ANALYZING, "Đang phân tích cấu trúc năng lực và bằng chứng từ JD...", 45)
+            self._persist_job_state(job_id, JDJobStatus.ANALYZING, "Đang phân tích cấu trúc năng lực và bằng chứng từ JD...", 15)
             if existing_analysis:
                 analysis_fields = {field.name: getattr(existing_analysis, field.name) for field in fields(JobAnalysis)}
                 analysis_fields["evidence"] = [JDEvidence(**item) for item in (existing_analysis.evidence or [])]
@@ -207,7 +207,7 @@ class JDWorkflowOrchestrator:
             # ----------------------------------------------------
             # STAGE 4: BLUEPRINT PLANNING (Progress 65%)
             # ----------------------------------------------------
-            self._persist_job_state(job_id, JDJobStatus.PLANNING, "Đang lập Interview Blueprint theo 3 chặng phỏng vấn...", 65)
+            self._persist_job_state(job_id, JDJobStatus.PLANNING, "Đang lập Interview Blueprint theo 3 chặng phỏng vấn...", 18)
             if existing_blueprint:
                 blueprint_fields = {field.name: getattr(existing_blueprint, field.name) for field in fields(InterviewBlueprint) if field.name != "industry"}
                 blueprint_fields["sections"] = [BlueprintSection(**item) for item in existing_blueprint.sections]
@@ -248,7 +248,7 @@ class JDWorkflowOrchestrator:
             # ----------------------------------------------------
             # STAGE 5: QUESTION GENERATION & VARIANTS (Progress 85%)
             # ----------------------------------------------------
-            self._persist_job_state(job_id, JDJobStatus.GENERATING, "Đang sinh các biến thể bộ đề phỏng vấn...", 85)
+            self._persist_job_state(job_id, JDJobStatus.GENERATING, "Đang sinh các biến thể bộ đề phỏng vấn...", 20)
             async def save_batch(variant_number: int, stage: str, batch_index: int, pools: dict[str, list[ScriptItem]]) -> None:
                 variant_id = f"var_{job_id}_{variant_number}"
                 snapshot = {key: [QuestionAggregator.serialize_item(item) for item in items] for key, items in pools.items()}
@@ -269,8 +269,9 @@ class JDWorkflowOrchestrator:
                     payload["completed_batches"] = sorted(batch_ids)
                     job_record.request_payload = payload
                     session.commit()
-                progress = min(94, 85 + (variant_number - 1) * 4 + count * 4 // 25)
-                self._persist_job_state(job_id, JDJobStatus.GENERATING, f"Bien the {variant_number}: {stage} ({count}/25 cau)", progress)
+                progress = 20 + 3 * min(25, count)
+                logger.info("JD job %s saved question %d/25 (%s batch %d)", job_id, count, stage, batch_index)
+                self._persist_job_state(job_id, JDJobStatus.GENERATING, f"Đã tạo {count}/25 câu hỏi ({stage})", progress)
 
             async def report_rate_limit(stage: str, wait_seconds: int) -> None:
                 with self.session_factory() as session:

@@ -8310,7 +8310,6 @@
           "jd-interviews"
         ],
         "summary": "Get Community Jd Jobs",
-        "description": "Lấy danh sách các bộ đề JD đã tạo thành công và được chia sẻ công khai bởi cộng đồng.",
         "operationId": "get_community_jd_jobs_api_v1_interviews_from_jd_community_jobs_get",
         "parameters": [
           {
@@ -8527,6 +8526,167 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/JDJobStatusOut"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/interviews/from-jd/jobs/{job_id}/status/stream": {
+      "get": {
+        "tags": [
+          "jd-interviews"
+        ],
+        "summary": "Stream Job Progress",
+        "operationId": "stream_job_progress_api_v1_interviews_from_jd_jobs__job_id__status_stream_get",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "job_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Job Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/interviews/from-jd/jobs/{job_id}/review-context": {
+      "post": {
+        "tags": [
+          "jd-interviews"
+        ],
+        "summary": "Review And Update Jd Context",
+        "operationId": "review_and_update_jd_context_api_v1_interviews_from_jd_jobs__job_id__review_context_post",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "job_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Job Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/JDReviewContextIn"
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JDJobStatusOut"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/interviews/from-jd/jobs/{job_id}/select-variant": {
+      "post": {
+        "tags": [
+          "jd-interviews"
+        ],
+        "summary": "Select Jd Variant",
+        "operationId": "select_jd_variant_api_v1_interviews_from_jd_jobs__job_id__select_variant_post",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "job_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Job Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/JDSelectVariantIn"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Select Jd Variant Api V1 Interviews From Jd Jobs  Job Id  Select Variant Post"
                 }
               }
             }
@@ -13725,6 +13885,24 @@
             "type": "integer",
             "title": "Progress Pct"
           },
+          "completed_questions": {
+            "type": "integer",
+            "title": "Completed Questions",
+            "default": 0
+          },
+          "total_questions": {
+            "type": "integer",
+            "title": "Total Questions",
+            "default": 25
+          },
+          "partial_questions": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "type": "array",
+            "title": "Partial Questions"
+          },
           "result": {
             "anyOf": [
               {
@@ -13747,6 +13925,18 @@
               }
             ],
             "title": "Error"
+          },
+          "warnings": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Warnings"
+          },
+          "can_edit": {
+            "type": "boolean",
+            "title": "Can Edit",
+            "default": false
           }
         },
         "type": "object",
@@ -13891,6 +14081,11 @@
             "type": "boolean",
             "title": "Is Custom Jd",
             "default": false
+          },
+          "schema_version": {
+            "type": "integer",
+            "title": "Schema Version",
+            "default": 1
           }
         },
         "type": "object",
@@ -13906,6 +14101,116 @@
         ],
         "title": "JDJobSummaryOut"
       },
+      "JDReviewContextIn": {
+        "properties": {
+          "role_title": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Role Title",
+            "description": "Tên chức danh công việc sau khi xem xét"
+          },
+          "seniority": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Seniority",
+            "description": "Cấp độ kinh nghiệm (intern, fresher, junior, mid, senior, lead)"
+          },
+          "professional_domain": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Professional Domain",
+            "description": "Chuyên môn của vị trí phỏng vấn"
+          },
+          "industry": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Industry",
+            "description": "Ngành nghề / lĩnh vực (vd: Kế toán - Tài chính, Phát triển phần mềm...)"
+          },
+          "company": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Company",
+            "description": "Tên công ty"
+          },
+          "responsibilities": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Responsibilities",
+            "description": "Danh sách trách nhiệm chính"
+          },
+          "required_skills": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Required Skills",
+            "description": "Danh sách kỹ năng chính"
+          }
+        },
+        "type": "object",
+        "title": "JDReviewContextIn"
+      },
+      "JDSelectVariantIn": {
+        "properties": {
+          "variant_id": {
+            "type": "string",
+            "title": "Variant Id",
+            "description": "ID của biến thể bộ đề muốn chọn làm mặc định"
+          }
+        },
+        "type": "object",
+        "required": [
+          "variant_id"
+        ],
+        "title": "JDSelectVariantIn"
+      },
       "JDStartSessionIn": {
         "properties": {
           "mode": {
@@ -13919,6 +14224,18 @@
             "title": "Barge In Enabled",
             "default": false
           },
+          "variant_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Variant Id",
+            "description": "Mã biến thể bộ đề muốn sử dụng"
+          },
           "selected_stages": {
             "anyOf": [
               {
@@ -13931,7 +14248,8 @@
                 "type": "null"
               }
             ],
-            "title": "Selected Stages"
+            "title": "Selected Stages",
+            "description": "Danh sách các chặng đã chọn (warmup, technical, closing)"
           },
           "stage_configs": {
             "anyOf": [
@@ -13947,6 +14265,34 @@
               }
             ],
             "title": "Stage Configs"
+          },
+          "duration_minutes": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "maximum": 90.0,
+                "minimum": 15.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Duration Minutes"
+          },
+          "planned_question_ids": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Planned Question Ids",
+            "description": "Danh sách câu hỏi dự kiến hỏi trong phiên"
           }
         },
         "type": "object",

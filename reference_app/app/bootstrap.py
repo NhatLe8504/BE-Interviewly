@@ -8,6 +8,76 @@ def _auto_migrate_columns(engine: Any) -> None:
     with engine.begin() as conn:
         dialect = engine.dialect.name
         if dialect == "postgresql":
+            conn.exec_driver_sql("""
+                CREATE TABLE IF NOT EXISTS jd_script_variants (
+                    id SERIAL PRIMARY KEY,
+                    job_id VARCHAR(36) NOT NULL REFERENCES jd_generation_jobs(job_id) ON DELETE CASCADE,
+                    variant_id VARCHAR(64) UNIQUE NOT NULL,
+                    schema_version INTEGER DEFAULT 2 NOT NULL,
+                    context_version INTEGER DEFAULT 1 NOT NULL,
+                    status VARCHAR(32) DEFAULT 'draft' NOT NULL,
+                    stage_pools JSON NOT NULL,
+                    warnings JSON,
+                    quality_score FLOAT DEFAULT 1.0 NOT NULL,
+                    created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW() NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS jd_session_snapshots (
+                    id SERIAL PRIMARY KEY,
+                    session_id BIGINT UNIQUE NOT NULL REFERENCES interview_sessions(session_id) ON DELETE CASCADE,
+                    job_id VARCHAR(36) NOT NULL,
+                    variant_id VARCHAR(64) NOT NULL,
+                    context_version INTEGER DEFAULT 1 NOT NULL,
+                    role_title VARCHAR(255) NOT NULL,
+                    domain VARCHAR(255) DEFAULT '' NOT NULL,
+                    selection_seed BIGINT,
+                    seniority VARCHAR(32) DEFAULT 'junior' NOT NULL,
+                    language VARCHAR(16) DEFAULT 'vi' NOT NULL,
+                    company VARCHAR(255),
+                    selected_stages JSON NOT NULL,
+                    planned_question_ids_by_stage JSON NOT NULL,
+                    stage_items JSON NOT NULL,
+                    created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW() NOT NULL
+                );
+            """)
+        elif dialect == "sqlite":
+            try:
+                conn.exec_driver_sql("""
+                    CREATE TABLE IF NOT EXISTS jd_script_variants (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        job_id VARCHAR(36) NOT NULL,
+                        variant_id VARCHAR(64) UNIQUE NOT NULL,
+                        schema_version INTEGER DEFAULT 2 NOT NULL,
+                        context_version INTEGER DEFAULT 1 NOT NULL,
+                        status VARCHAR(32) DEFAULT 'draft' NOT NULL,
+                        stage_pools JSON NOT NULL,
+                        warnings JSON,
+                        quality_score FLOAT DEFAULT 1.0 NOT NULL,
+                        created_at DATETIME DEFAULT CURRENT_TIMESTAMP NOT NULL
+                    );
+                """)
+                conn.exec_driver_sql("""
+                    CREATE TABLE IF NOT EXISTS jd_session_snapshots (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        session_id BIGINT UNIQUE NOT NULL,
+                        job_id VARCHAR(36) NOT NULL,
+                        variant_id VARCHAR(64) NOT NULL,
+                        context_version INTEGER DEFAULT 1 NOT NULL,
+                        role_title VARCHAR(255) NOT NULL,
+                        domain VARCHAR(255) DEFAULT '' NOT NULL,
+                        selection_seed BIGINT,
+                        seniority VARCHAR(32) DEFAULT 'junior' NOT NULL,
+                        language VARCHAR(16) DEFAULT 'vi' NOT NULL,
+                        company VARCHAR(255),
+                        selected_stages JSON NOT NULL,
+                        planned_question_ids_by_stage JSON NOT NULL,
+                        stage_items JSON NOT NULL,
+                        created_at DATETIME DEFAULT CURRENT_TIMESTAMP NOT NULL
+                    );
+                """)
+            except Exception:
+                pass
+
+        if dialect == "postgresql":
             # Create enums if not exist
             conn.exec_driver_sql("""
                 DO $$ BEGIN
@@ -46,6 +116,17 @@ def _auto_migrate_columns(engine: Any) -> None:
                 ("job_roles", "is_active", "BOOLEAN DEFAULT TRUE NOT NULL"),
                 ("candidate_profiles", "mascot_id", "VARCHAR(32) DEFAULT 'fox-pixel' NOT NULL"),
                 ("job_readiness_checks", "analysis_engine", "VARCHAR(16) DEFAULT 'heuristic' NOT NULL"),
+                ("jd_generation_jobs", "schema_version", "INTEGER DEFAULT 1 NOT NULL"),
+                ("jd_generation_jobs", "selected_variant_id", "VARCHAR(64)"),
+                ("job_analyses", "industry", "VARCHAR(255) DEFAULT ''"),
+                ("job_analyses", "professional_domain", "VARCHAR(255) DEFAULT ''"),
+                ("jd_session_snapshots", "selection_seed", "BIGINT"),
+                ("job_analyses", "domain_confidence", "FLOAT DEFAULT 1.0 NOT NULL"),
+                ("job_analyses", "constraints", "JSON DEFAULT '[]'"),
+                ("job_analyses", "evidence", "JSON DEFAULT '[]'"),
+                ("job_analyses", "analysis_status", "VARCHAR(32) DEFAULT 'ready' NOT NULL"),
+                ("job_analyses", "warnings", "JSON DEFAULT '[]'"),
+                ("job_analyses", "generation_source", "VARCHAR(32) DEFAULT 'llm' NOT NULL"),
             ]:
                 conn.exec_driver_sql(
                     f"ALTER TABLE {table_name} ADD COLUMN IF NOT EXISTS {col_name} {col_def};"
@@ -78,6 +159,17 @@ def _auto_migrate_columns(engine: Any) -> None:
                 ("job_roles", "is_active", "BOOLEAN DEFAULT 1 NOT NULL"),
                 ("candidate_profiles", "mascot_id", "VARCHAR(32) DEFAULT 'fox-pixel' NOT NULL"),
                 ("job_readiness_checks", "analysis_engine", "VARCHAR(16) DEFAULT 'heuristic' NOT NULL"),
+                ("jd_generation_jobs", "schema_version", "INTEGER DEFAULT 1 NOT NULL"),
+                ("jd_generation_jobs", "selected_variant_id", "VARCHAR(64)"),
+                ("job_analyses", "industry", "VARCHAR(255) DEFAULT ''"),
+                ("job_analyses", "professional_domain", "VARCHAR(255) DEFAULT ''"),
+                ("jd_session_snapshots", "selection_seed", "BIGINT"),
+                ("job_analyses", "domain_confidence", "FLOAT DEFAULT 1.0"),
+                ("job_analyses", "constraints", "JSON"),
+                ("job_analyses", "evidence", "JSON"),
+                ("job_analyses", "analysis_status", "VARCHAR(32) DEFAULT 'ready'"),
+                ("job_analyses", "warnings", "JSON"),
+                ("job_analyses", "generation_source", "VARCHAR(32) DEFAULT 'llm'"),
             ]:
                 try:
                     conn.exec_driver_sql(f"ALTER TABLE {table_name} ADD COLUMN {col_name} {col_def};")
@@ -148,7 +240,7 @@ from .infrastructure.report.reportlab_pdf import ReportLabPdfGenerator
 from .infrastructure.security import JwtTokenService, Pbkdf2PasswordHasher
 from .infrastructure.speech.text_analyzer import RegexSpeechTextAnalyzer
 from .infrastructure.tts.edge_tts_adapter import EdgeTTSAdapter
-from .infrastructure.tts.elevenlabs_adapter import ElevenLabsTTSAdapter
+from .infrastructure.tts.voxelle_tts_adapter import VoxelleTTSAdapter
 from .infrastructure.tts.vieneu_adapter import VieNeuTTSAdapter
 from .infrastructure.storage.cloudinary_storage import CloudinaryStorageService
 
@@ -437,8 +529,8 @@ def build_services(
 
 
     edge_tts = EdgeTTSAdapter()
-    eleven_key = getattr(settings, "elevenlabs_api_key", "")
-    tts_adapter = VieNeuTTSAdapter(api_key=settings.vieneu_api_key, fallback=edge_tts)
+    voxelle_tts = VoxelleTTSAdapter(base_url=settings.tts_service_url, fallback=edge_tts)
+    tts_adapter = VieNeuTTSAdapter(api_key=settings.vieneu_api_key, fallback=voxelle_tts)
 
     # Automated Job Ingestion Worker
     from .application.job_aggregator.worker import JobIngestionWorker
@@ -489,10 +581,9 @@ def build_services(
         storage_service=storage_service,
         cache_service=cache_service,
         tts_adapter=tts_adapter,
+        check_voxelle_health=voxelle_tts.check_health,
         llm_voice_adapter=llm_adapter,
         job_worker=job_worker,
         cv_service=cv_service,
         course_service=course_service,
     )
-
-
