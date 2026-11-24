@@ -184,14 +184,10 @@ DEFAULT_VNPAY_HASH_SECRET = "SANDBOXSECRETKEY1234567890ABCDEF"
 DEFAULT_VNPAY_PAYMENT_URL = "https://sandbox.vnpayment.vn/paymentv2/vpcpay.html"
 DEFAULT_VNPAY_RETURN_URL = "http://localhost:3000/subscription/result/success"
 
-
-
 # Groq Ultra-Fast LPU Configuration
 DEFAULT_GROQ_KEY = "dummy-groq-key-configured-in-env"
 DEFAULT_GROQ_MODEL = "openai/gpt-oss-120b"
 DEFAULT_GROQ_BASE_URL = "https://api.groq.com/openai/v1"
-
-
 
 # xGate Payment Gateway Config
 DEFAULT_XGATE_API_KEY = "xgate_86c34581a1efc75cf97ab04f51eae3845030"
@@ -235,7 +231,7 @@ class Settings:
     jev_api_key: str = ""
     jev_api_url: str = "https://api.typesafe.ai/v1/systemone"
     jev_model: str = "jev-latest"
-    elevenlabs_api_key: str = ""
+    tts_service_url: str = "http://127.0.0.1:8090"
     vieneu_api_key: str = ""
 
     @classmethod
@@ -297,6 +293,6 @@ class Settings:
             jev_api_key=os.environ.get("JEV_API_KEY", ""),
             jev_api_url=os.environ.get("JEV_API_URL", "https://api.typesafe.ai/v1/systemone"),
             jev_model=os.environ.get("JEV_MODEL", "jev-latest"),
-            elevenlabs_api_key=os.environ.get("ELEVENLABS_API_KEY", ""),
+            tts_service_url=os.environ.get("TTS_SERVICE_URL", "http://127.0.0.1:8090"),
             vieneu_api_key=os.environ.get("VIENEU_API_KEY", ""),
         )

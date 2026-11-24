@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 from ..config import Settings
@@ -29,6 +30,7 @@ class ServiceContainer:
     storage_service: Any = None
     cache_service: Any = None
     tts_adapter: Any = None
+    check_voxelle_health: Callable[[], Awaitable[bool]] | None = None
     llm_voice_adapter: Any = None
     job_worker: Any = None
     cv_service: Any = None
