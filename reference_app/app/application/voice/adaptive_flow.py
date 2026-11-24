@@ -131,6 +131,9 @@ def create_snapshot(script_items: list[dict[str, Any]], stages: list[str], durat
             "id": item_id, "stage": stage, "question": question,
             "type": str(raw.get("type") or raw.get("subtype") or raw.get("section_type", "technical")),
             "signals": signals or ["Answer addresses the question with a concrete example"],
+            "rationale": raw.get("rationale", ""),
+            "sample_good_answer": raw.get("sample_good_answer", ""),
+            "follow_up_probes": raw.get("follow_up_probes", []),
             "required": raw.get("required", True) is not False, "status": "not_asked",
             "evidence": {}, "answers": [], "probes": 0,
         })

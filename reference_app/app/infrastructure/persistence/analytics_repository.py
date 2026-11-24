@@ -23,7 +23,7 @@ from ...domain.analytics import (
     WeakPointRecommendation,
 )
 from .models.enums import SessionStatus
-from .models.session_plan import InterviewFlowState
+from .models.session_plan import InterviewFlowState, InterviewQuestionGroupScore
 from .models.session import (
     AnswerEvaluation,
     InterviewSession,
@@ -457,6 +457,45 @@ class SqlAlchemyAnalyticsRepository:
             avg_example=avg_ex,
         )
 
+    def _group_session_result(self, session: Session, detail: SessionDetail, flow: dict) -> SessionResultReport:
+        items = flow.get("items", [])
+        scores = {row.question_key: row for row in session.query(InterviewQuestionGroupScore).filter_by(session_id=detail.session_id)}
+        complete = detail.status == "completed" and bool(items) and all(item["id"] in scores for item in items)
+        count = len(items) or 1
+        total = round(sum(scores[item["id"]].score for item in items) * 10 / count, 1) if complete else None
+
+        def category(name: str) -> float | None:
+            return round(sum(getattr(scores[item["id"]], name) for item in items) * 10 / count, 1) if complete else None
+
+        if total is None:
+            badge = "Chưa đủ dữ liệu để xếp loại"
+        elif total >= 85:
+            badge = "Kết quả luyện tập nổi bật"
+        elif total >= 70:
+            badge = "Kết quả luyện tập khá"
+        elif total >= 50:
+            badge = "Cần cải thiện thêm"
+        else:
+            badge = "Cần luyện tập nền tảng"
+        visible = detail.status == "completed"
+        group_scores = [{
+            "question_id": item["id"], "stage": item["stage"], "question": item["question"],
+            "score": round(scores[item["id"]].score * 10 / count, 2) if visible and item["id"] in scores else None,
+            "max_score": round(100 / count, 2),
+            "feedback": scores[item["id"]].feedback if visible and item["id"] in scores else "pending",
+        } for item in items]
+        return SessionResultReport(
+            session_id=detail.session_id, candidate_id=detail.candidate_id, status=detail.status,
+            total_score=total, readiness_badge=badge, clarity_score=category("clarity"),
+            structure_score=category("structure"), evidence_score=category("evidence"),
+            speaking_pace_wpm=None, pace_rating=None, filler_count=None, filler_words=[],
+            pause_duration=None, star_analysis=None,
+            evaluation_status="ready" if complete else "pending" if detail.status != "completed" else "partial",
+            evaluated_turns=len(scores), eligible_turns=len(items), turns=detail.turns,
+            total_turns=len(detail.turns), performance_rating=badge,
+            scoring_version=2, group_scores=group_scores,
+        )
+
     def get_session_result(
         self, session: Session, candidate_id: int, session_id: int
     ) -> SessionResultReport | None:
@@ -465,6 +504,8 @@ class SqlAlchemyAnalyticsRepository:
             return None
 
         flow = session.get(InterviewFlowState, session_id)
+        if flow and flow.snapshot.get("scoring_version") == 2:
+            return self._group_session_result(session, detail, flow.snapshot)
         groups = answer_groups(detail.turns, flow.snapshot if flow else None)
         eligible = [turn for group in groups for turn in group]
         evaluated = [turn for turn in eligible if all(score is not None for score in (

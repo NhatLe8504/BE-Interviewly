@@ -10,6 +10,8 @@ from sqlalchemy import (
     ForeignKey,
     Index,
     Integer,
+    Float,
+    UniqueConstraint,
     String,
     Text,
     func,
@@ -79,3 +81,18 @@ class SessionQuestionSelection(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now(),
     )
+
+
+class InterviewQuestionGroupScore(Base):
+    __tablename__ = "interview_question_group_scores"
+    __table_args__ = (UniqueConstraint("session_id", "question_key", name="uq_session_question_group"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    session_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("interview_sessions.session_id", ondelete="CASCADE"), nullable=False, index=True)
+    question_key: Mapped[str] = mapped_column(String(128), nullable=False)
+    score: Mapped[float] = mapped_column(Float, nullable=False)
+    clarity: Mapped[float] = mapped_column(Float, nullable=False)
+    structure: Mapped[float] = mapped_column(Float, nullable=False)
+    evidence: Mapped[float] = mapped_column(Float, nullable=False)
+    feedback: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())

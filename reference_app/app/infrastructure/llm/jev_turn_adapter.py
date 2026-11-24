@@ -51,6 +51,16 @@ class JevInterviewTurnJudge:
             "instructions": "How does the latest answer respond to the current interview question?",
             "criteria": _DISPOSITIONS,
         }
+        questions["engagement"] = {
+            "type": "choice",
+            "instructions": "Assess the candidate's latest answer and recent replies. Choose stop only for an explicit wish to end the whole interview, discouraged for clear frustration or inability to keep answering, continue for an explicit wish to keep interviewing, otherwise neutral. Saying 'I cannot answer this question' alone is neutral.",
+            "criteria": {
+                "stop": "Explicitly wants to end the interview now.",
+                "discouraged": "Clearly distressed, frustrated, or unable to continue answering repeatedly.",
+                "continue": "Explicitly wants to continue the interview.",
+                "neutral": "No clear interview-level preference.",
+            },
+        }
         questions["no_more"] = {
             "type": "noul",
             "instructions": "Does the candidate explicitly say there is nothing more to add to this question?",
@@ -94,10 +104,17 @@ class JevInterviewTurnJudge:
                     return TurnJudgment()
                 if confidence >= 0.6:
                     scores[signal] = float(score)
+            engagement = answers.get("engagement")
+            engagement_choice = "unknown"
+            if (isinstance(engagement, dict) and engagement.get("type") == "choice" and
+                    engagement.get("choice") in ("stop", "discouraged", "continue", "neutral") and
+                    (self._probability(engagement.get("confidence")) or 0) >= 0.75):
+                engagement_choice = engagement["choice"]
             result = TurnJudgment(
                 signal_scores=scores,
                 disposition=disposition["choice"] if disposition["confidence"] >= 0.6 else "uncertain",
                 explicitly_no_more=no_more["noul"] >= 0.85,
+                engagement=engagement_choice,
                 source="jev",
             )
             logger.info("Interview Jev judgment completed in %.0fms; usage=%s",

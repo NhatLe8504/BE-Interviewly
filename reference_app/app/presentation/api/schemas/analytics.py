@@ -159,3 +159,5 @@ class SessionResultOut(BaseSchema):
     turns: list[TurnDetailOut]
     total_turns: int = 0
     performance_rating: str = ""
+    scoring_version: int = 1
+    group_scores: list[dict[str, object]] = Field(default_factory=list)

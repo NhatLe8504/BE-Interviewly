@@ -19,6 +19,7 @@ from ....application.voice.entitlement import check_user_voice_entitlement
 from ....application.container import ServiceContainer
 from ....application.voice.orchestrator import VoiceInterviewOrchestrator
 from ....infrastructure.llm.jev_turn_adapter import JevInterviewTurnJudge
+from ....infrastructure.llm.jev_group_adapter import JevGroupJudge
 from ....application.voice.ports import VoiceConnectionPort
 
 router = APIRouter(tags=["voice"])
@@ -236,6 +237,11 @@ async def handle_voice_websocket_session(
         evaluation_service=getattr(container, "evaluation_service", None),
         user_id=authenticated_user_id,
         turn_judge=JevInterviewTurnJudge(
+            api_key=container.settings.jev_api_key,
+            api_url=container.settings.jev_api_url,
+            model=container.settings.jev_model,
+        ),
+        group_judge=JevGroupJudge(
             api_key=container.settings.jev_api_key,
             api_url=container.settings.jev_api_url,
             model=container.settings.jev_model,
@@ -479,12 +485,30 @@ def get_voice_options(
 ) -> VoiceOptionsOut:
     effective_user_id = user_id if user_id and user_id > 0 else None
     is_premium = check_user_voice_entitlement(session, effective_user_id) if effective_user_id else False
-    api_key = getattr(container.settings, "elevenlabs_api_key", "")
     data = get_voice_catalog_options(
-        is_premium, language=language, api_key=api_key,
+        is_premium,
+        language=language,
         vieneu_available=bool(container.settings.vieneu_api_key),
+        voxelle_available=bool(getattr(container.settings, "tts_service_url", True)),
     )
     return VoiceOptionsOut(**data)
+
+
+@router.get("/api/v1/voice/tts/status")
+async def get_tts_status(
+    user_id: int | None = Depends(get_optional_user_id),
+    container: ServiceContainer = Depends(get_container),
+) -> dict[str, str]:
+    if not user_id:
+        raise HTTPException(status_code=401, detail="Authentication required")
+    check = container.check_voxelle_health
+    voxelle = "unavailable"
+    if check and container.settings.tts_service_url:
+        voxelle = "ready" if await check() else "error"
+    return {
+        "voxelle": voxelle,
+        "vieneu": "configured" if container.settings.vieneu_api_key else "unavailable",
+    }
 
 
 @router.get("/api/v1/voice/preview")

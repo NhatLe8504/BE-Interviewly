@@ -34,7 +34,7 @@ from .session import (
     SpeechQualityAnalysis,
 )
 from .system import AuditLog, ModerationLog, SystemSetting
-from .session_plan import InterviewFlowState, InterviewSessionConfig, SessionQuestionSelection
+from .session_plan import InterviewFlowState, InterviewSessionConfig, SessionQuestionSelection, InterviewQuestionGroupScore
 from .user import CandidateProfile, User
 from . import cv as cv
 from .cv import CvDocumentRecord, CvGenerationJob

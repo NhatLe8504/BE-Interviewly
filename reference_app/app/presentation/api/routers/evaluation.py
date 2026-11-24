@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 from typing import Any
+import logging
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException
 
 from ....application.container import ServiceContainer
 from ....domain.errors import NotFoundError
@@ -18,6 +19,8 @@ from ..schemas.evaluation import (
     SpeechMetricsOut,
     StarAnalysisOut,
 )
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/v1/interviews", tags=["evaluations"])
 
@@ -75,6 +78,72 @@ def get_turn_evaluation(
         sample_better_answer=turn_eval.feedback.sample_better_answer if turn_eval.feedback else "",
         speech_metrics=speech_out,
     )
+
+
+@router.post("/sessions/{session_id}/evaluations/retry")
+def retry_missing_evaluations(
+    session_id: int,
+    user_id: int = Depends(get_current_user_id),
+    session: Any = Depends(get_session),
+    container: ServiceContainer = Depends(get_container),
+) -> dict[str, int]:
+    from sqlalchemy import text
+    from ....application.evaluation.commands import EvaluateTurnCommand
+    from ....infrastructure.persistence.models.enums import SessionStatus
+    from ....infrastructure.persistence.models.session import AnswerEvaluation, InterviewTurn
+    from ....infrastructure.persistence.models.session_plan import InterviewFlowState
+
+    interview = ensure_session_owner(session_id, user_id, session, container)
+    if interview.status != SessionStatus.completed:
+        raise HTTPException(status_code=409, detail="Chỉ có thể chấm bù sau khi kết thúc phỏng vấn")
+    flow = session.get(InterviewFlowState, session_id)
+    if flow and flow.snapshot.get("scoring_version") == 2:
+        from ....application.voice.group_evaluation import score_pending_groups
+        from ....infrastructure.llm.jev_group_adapter import JevGroupJudge
+        judge = JevGroupJudge(container.settings.jev_api_key, container.settings.jev_api_url, container.settings.jev_model)
+        retried = score_pending_groups(container.session_factory, session_id, judge)
+        session.expire_all()
+        return {"retried_turns": retried}
+    if session.bind.dialect.name == "postgresql":
+        locked = session.execute(text("SELECT pg_try_advisory_xact_lock(:id)"), {"id": session_id}).scalar()
+        if not locked:
+            raise HTTPException(status_code=409, detail="Phiên này đang được chấm, vui lòng thử lại sau")
+
+    flow = session.get(InterviewFlowState, session_id)
+    if not flow:
+        raise HTTPException(status_code=400, detail="Không tìm thấy dữ liệu câu hỏi để chấm bù")
+    turns = {turn.turn_number: turn for turn in session.query(InterviewTurn).filter_by(session_id=session_id)}
+    retry_count = 0
+    for item in (flow.snapshot or {}).get("items", []):
+        if item.get("stage") != "technical":
+            continue
+        answers = item.get("answers", [])
+        for index, answer in enumerate(answers):
+            turn = turns.get(answer.get("turn_id"))
+            if not turn or not (turn.transcribed_text or "").strip() or not (turn.message_text or "").strip():
+                continue
+            if session.query(AnswerEvaluation).filter_by(turn_id=turn.turn_id).first():
+                continue
+            try:
+                container.evaluation_service.evaluate_turn(session, EvaluateTurnCommand(
+                    session_id=session_id, turn_id=turn.turn_id,
+                    question_text=turn.message_text.strip(), answer_text=turn.transcribed_text.strip(),
+                    role_name=interview.role.role_name if interview.role else "Ứng viên",
+                    level=getattr(interview.experience_level, "value", "junior"),
+                    language=getattr(interview.language, "value", "vi"),
+                    question_type=item.get("type", "technical"),
+                    reference_question=item.get("question"),
+                    expected_signals=tuple(item.get("signals", [])[:6]),
+                    previous_answers=tuple(str(previous.get("text", ""))[:400] for previous in answers[max(0, index - 3):index]),
+                ))
+                retry_count += 1
+            except Exception:
+                session.rollback()
+                logger.exception("Failed retrying evaluation for session %s turn %s", session_id, turn.turn_id)
+                raise HTTPException(status_code=503, detail="Chấm điểm chưa thành công; vui lòng thử lại sau")
+    if retry_count:
+        container.evaluation_service.refresh_session_score(session, session_id)
+    return {"retried_turns": retry_count}
 
 
 @router.get(

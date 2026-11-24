@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 
 
@@ -179,3 +179,5 @@ class SessionResultReport:
     turns: list[TurnDetailItem]
     total_turns: int = 0
     performance_rating: str = ""
+    scoring_version: int = 1
+    group_scores: list[dict[str, object]] = field(default_factory=list)

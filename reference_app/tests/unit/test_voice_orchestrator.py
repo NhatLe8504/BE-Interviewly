@@ -884,3 +884,43 @@ async def test_orchestrator_jd_session_never_falls_back_to_generic_bank_when_exh
     # Second call (pool exhausted) must NOT fallback to question bank
     orch._resolve_next_intent()
     assert orch.current_intent_ctx is None
+
+
+@pytest.mark.anyio
+async def test_jev_discouragement_offers_optional_stage_skip() -> None:
+    class DiscouragedJudge:
+        def judge(self, question: str, signals: list[str], evidence: dict,
+                  answer: str, context: list[dict[str, str]]) -> TurnJudgment:
+            return TurnJudgment(disposition="cannot_answer", engagement="discouraged", source="jev")
+
+    conn = FakeVoiceConnection()
+    orch = VoiceInterviewOrchestrator(
+        session_id=212, connection=conn, tts=FakeTTS(), llm=FakeLLM(),
+        turn_judge=DiscouragedJudge(), selected_stages=["warmup", "technical", "closing"],
+    )
+    orch.flow = create_snapshot([
+        {"stage": "warmup", "question": "Giới thiệu bản thân?", "signals": ["experience"]},
+        {"stage": "technical", "question": "Bạn xử lý cache thế nào?", "signals": ["cache"]},
+        {"stage": "closing", "question": "Bạn có câu hỏi nào không?", "signals": ["questions"]},
+    ], ["warmup", "technical", "closing"], 30)
+    await orch.handle_client_ready(response_mode="text")
+    await orch._active_task
+    await orch.handle_final_transcript("Em không trả lời được, em nản quá.", turn_id=orch.current_turn_id)
+    await orch._judgment_task
+    await orch._active_task
+    proposal = orch.flow["pending"]
+    assert proposal["reason"] == "candidate_welfare"
+    assert proposal["kind"] == "stage"
+    assert any(event["type"] == "stage_transition_proposed" for event in conn.events)
+    assert orch.get_current_stage().id == "warmup"
+
+    await orch.handle_final_transcript("Có, em vẫn muốn tiếp tục", turn_id=orch.current_turn_id)
+    await orch._active_task
+    assert orch.flow["pending"] is None
+    assert orch.get_current_stage().id == "warmup"
+
+    await orch._offer_welfare_transition()
+    await orch._active_task
+    proposal = orch.flow["pending"]
+    await orch.handle_stage_transition_confirm(proposal["id"], proposal["stage_version"])
+    assert orch.get_current_stage().id == "technical"

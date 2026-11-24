@@ -9,6 +9,7 @@ class TurnJudgment:
     signal_scores: dict[str, float] = field(default_factory=dict)
     disposition: str = "uncertain"
     explicitly_no_more: bool = False
+    engagement: str = "unknown"
     source: str = "fallback"
 
 

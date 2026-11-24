@@ -65,9 +65,11 @@ class VoiceInterviewOrchestrator:
         evaluation_service: Any = None,
         user_id: int | None = None,
         turn_judge: InterviewTurnJudge | None = None,
+        group_judge: Any = None,
     ) -> None:
         self.user_id = user_id
         self.turn_judge = turn_judge
+        self.group_judge = group_judge
         self.flow: dict[str, Any] | None = None
         self._judgment_task: asyncio.Task | None = None
         self._adaptive_probe_target: str | None = None
@@ -154,6 +156,7 @@ class VoiceInterviewOrchestrator:
         self._initial_opening_text: str | None = None
         self._has_unvoiced_opening: bool = False
         self._background_tasks: set[asyncio.Task] = set()
+        self._group_score_tasks: set[asyncio.Task] = set()
 
         self._load_flow()
         self._load_existing_turns_from_db()
@@ -233,6 +236,7 @@ class VoiceInterviewOrchestrator:
             self.total_duration_minutes, self.language,
             allow_generic_fallback=not is_jd_snapshot,
         )
+        self.flow["scoring_version"] = 2 if self.session_factory else 1
         self.current_stage_index = 0
         self.stage_time_limits = self.flow["budgets"]
         if self.session_factory:
@@ -1027,7 +1031,18 @@ class VoiceInterviewOrchestrator:
                 )) and not any(phrase in clean_text.lower() for phrase in (
                     "không bỏ qua", "đừng bỏ qua", "don't skip", "do not skip",
                 ))
-                if (agrees and pending["reason"] != "overtime") or (explicitly_skips and len(clean_text) < 80):
+                if pending["reason"] == "candidate_welfare":
+                    wants_to_leave = clean_text.lower().strip(" .,!?:;\n\t") in {
+                        "không", "không muốn", "thôi", "dừng", "kết thúc", "no", "no thanks", "stop",
+                    } or (explicitly_skips and len(clean_text) < 80)
+                    if wants_to_leave:
+                        await self.handle_stage_transition_confirm(pending["id"], pending["stage_version"])
+                        return
+                    await self.handle_stage_transition_defer(
+                        proposal_id=pending["id"], stage_version=pending["stage_version"]
+                    )
+                    return
+                elif (agrees and pending["reason"] != "overtime") or (explicitly_skips and len(clean_text) < 80):
                     await self.handle_stage_transition_confirm(pending["id"], pending["stage_version"])
                     return
                 self.flow["pending"] = None
@@ -1041,7 +1056,7 @@ class VoiceInterviewOrchestrator:
                 await self._offer_adaptive_transition()
                 return
             await self.set_state(VoiceSessionState.THINK)
-            if self.get_current_stage().id == StageId.TECHNICAL.value:
+            if self.get_current_stage().id == StageId.TECHNICAL.value and self.flow.get("scoring_version") != 2:
                 self._schedule_answer_evaluation(self.current_turn_id)
             self._judgment_task = asyncio.create_task(
                 self._process_adaptive_answer(self.current_turn_id, clean_text, self.flow["stage_version"])
@@ -1088,6 +1103,31 @@ class VoiceInterviewOrchestrator:
             "stage_name": next_stage.name_vi if self.language == "vi" else next_stage.name_en,
             "elapsed_seconds": progress["elapsed_seconds"], "stage_max_seconds": progress["target_seconds"],
         })
+
+    async def _offer_welfare_transition(self) -> None:
+        if not self.flow or self.flow.get("pending"):
+            return
+        is_last = self.flow["stage_index"] == len(self.flow["stages"]) - 1
+        self.flow["pending"] = {
+            "id": uuid.uuid4().hex, "stage_version": self.flow["stage_version"],
+            "kind": "end" if is_last else "stage", "reason": "candidate_welfare",
+            "turn_id": self.current_turn_id + 1,
+        }
+        self.flow["difficulty_streak"] = 0
+        self._save_flow()
+        await self._emit_flow_progress()
+        await self.set_state(VoiceSessionState.THINK)
+        self.current_turn_id += 1
+        text = (
+            "Mình thấy phần này có thể đang hơi khó hoặc bạn muốn dừng. Bạn còn muốn tiếp tục phỏng vấn không? "
+            + ("Nếu không, bạn có thể xác nhận kết thúc; nếu muốn, mình sẽ tiếp tục hỏi."
+               if is_last else "Nếu không, bạn có thể xác nhận chuyển sang phần tiếp theo; nếu muốn, mình sẽ tiếp tục hỏi.")
+            if self.language == "vi" else
+            "This section may feel difficult, or you may want to stop. Would you like to continue the interview? "
+            + ("You can confirm the end, or continue with another question."
+               if is_last else "You can confirm moving to the next section, or continue with another question.")
+        )
+        self._active_task = asyncio.create_task(self._stream_predefined_text(text))
 
     async def _offer_adaptive_transition(self, closing_no_more: bool = False) -> None:
         if not self.flow or self.flow.get("pending"):
@@ -1160,6 +1200,21 @@ class VoiceInterviewOrchestrator:
             if (self.state == VoiceSessionState.COMPLETED or not self.flow or
                     self.flow["stage_version"] != version or self.flow.get("current_item") != item["id"]):
                 return
+            difficulty = judgment.source == "jev" and judgment.disposition == "cannot_answer"
+            streak = self.flow.get("difficulty_streak", 0) + 1 if difficulty else 0
+            self.flow["difficulty_streak"] = 0 if judgment.engagement == "continue" else streak
+            if judgment.source == "jev" and (judgment.engagement in ("stop", "discouraged") or
+                                            (streak >= 2 and judgment.engagement != "continue")):
+                self.flow["last_turn"] = turn_id
+                if item:
+                    item.setdefault("answers", []).append({"turn_id": turn_id, "text": answer[:2000]})
+                    item["status"] = "completed_unresolved"
+                    item["reason"] = "candidate_difficulty"
+                    self.flow["current_item"] = None
+                self._save_flow()
+                self._schedule_group_scoring()
+                await self._offer_welfare_transition()
+                return
             if self.get_current_stage().id == StageId.CLOSING.value:
                 self.flow["last_turn"] = turn_id
                 item.setdefault("answers", []).append({"turn_id": turn_id, "text": answer[:2000]})
@@ -1170,6 +1225,7 @@ class VoiceInterviewOrchestrator:
                 if judgment.explicitly_no_more or no_questions:
                     skip_remaining(self.flow, "candidate_has_no_more_questions")
                     self._save_flow()
+                    self._schedule_group_scoring()
                     await self._emit_flow_progress()
                     await self._offer_adaptive_transition(closing_no_more=True)
                 else:
@@ -1184,6 +1240,8 @@ class VoiceInterviewOrchestrator:
                 return
             action, target = apply_judgment(self.flow, judgment, turn_id, answer)
             self._save_flow()
+            if action == "next_item":
+                self._schedule_group_scoring()
             await self._emit_flow_progress()
             if action == "clarify":
                 self._adaptive_probe_target = "clarify_once"
@@ -1253,17 +1311,18 @@ class VoiceInterviewOrchestrator:
                     pending["id"] != proposal_id or stage_version != self.flow["stage_version"]):
                 return
             if pending["kind"] == "end":
-                if pending["reason"] == "overtime":
-                    skip_remaining(self.flow, "candidate_confirmed_overtime_skip")
+                if pending["reason"] in ("overtime", "candidate_welfare"):
+                    skip_remaining(self.flow, "candidate_confirmed_skip")
                 await self.handle_stop_session()
                 return
             await self.cancel_current_generation()
-            if pending["reason"] == "overtime":
-                skip_remaining(self.flow, "candidate_confirmed_overtime_skip")
+            if pending["reason"] in ("overtime", "candidate_welfare"):
+                skip_remaining(self.flow, "candidate_confirmed_skip")
             prev_stage = self.get_current_stage()
             self._summarize_stage(prev_stage.id)
             advance_stage(self.flow)
             self._save_flow()
+            self._schedule_group_scoring()
             self.current_stage_index = self.flow["stage_index"]
             self.turns_in_current_stage = 0
             self.current_turn_id += 1
@@ -1346,6 +1405,15 @@ class VoiceInterviewOrchestrator:
         await self.set_state(VoiceSessionState.LISTEN)
         if self.connection.is_open():
             await self.connection.send_event({"type": "stage_transition_deferred"})
+        if self.flow and pending and pending["reason"] == "candidate_welfare":
+            next_item = current_item(self.flow)
+            self._resolve_next_intent(exclude_used=True)
+            await self._emit_question_context()
+            self.current_turn_id += 1
+            await self.set_state(VoiceSessionState.THINK)
+            self._active_task = asyncio.create_task(
+                self._run_llm_and_tts_pipeline(next_question_item=next_item)
+            )
 
     async def handle_request_hint(self, question_id: int | None = None) -> None:
         if self.mock_mode == "strict":
@@ -1828,7 +1896,17 @@ class VoiceInterviewOrchestrator:
                             self._save_flow()
 
                 if is_session_finishing:
+                    if self.flow and self.flow.get("scoring_version") == 2:
+                        for group in self.flow["items"]:
+                            if group["status"] not in ("completed_covered", "completed_unresolved", "skipped_with_reason"):
+                                group["status"] = "completed_unresolved" if group.get("answers") else "not_asked"
+                        self._save_flow()
+                    if self._group_score_tasks:
+                        await asyncio.gather(*list(self._group_score_tasks), return_exceptions=True)
                     persisted = await asyncio.to_thread(self._persist_session_completion)
+                    if persisted and self.flow and self.flow.get("scoring_version") == 2 and self.group_judge:
+                        from .group_evaluation import score_pending_groups
+                        await asyncio.to_thread(score_pending_groups, self.session_factory, self.session_id, self.group_judge)
                     if persisted:
                         await self.set_state(VoiceSessionState.COMPLETED)
                         self._schedule_session_tracking_sync()
@@ -2230,6 +2308,7 @@ class VoiceInterviewOrchestrator:
             item["reason"] = "candidate_requested_new_question"
             self.flow["current_item"] = None
             self._save_flow()
+            self._schedule_group_scoring()
             await self._emit_flow_progress()
             next_item = current_item(self.flow)
             if next_item:
@@ -2350,6 +2429,16 @@ class VoiceInterviewOrchestrator:
             db.rollback()
         finally:
             db.close()
+
+    def _schedule_group_scoring(self) -> None:
+        if not self.flow or self.flow.get("scoring_version") != 2 or not self.session_factory or not self.group_judge:
+            return
+        from .group_evaluation import score_pending_groups
+        task = asyncio.create_task(asyncio.to_thread(
+            score_pending_groups, self.session_factory, self.session_id, self.group_judge,
+        ))
+        self._group_score_tasks.add(task)
+        task.add_done_callback(self._group_score_tasks.discard)
 
     def _schedule_answer_evaluation(self, turn_number: int) -> None:
         if not self.session_factory or not self.evaluation_service:
@@ -2493,7 +2582,8 @@ class VoiceInterviewOrchestrator:
                         row.completed_at = datetime.now(timezone.utc)
                 elif not row.completed_at:
                     row.completed_at = datetime.now(timezone.utc)
-                if self.evaluation_service and hasattr(self.evaluation_service, "refresh_session_score"):
+                if (self.evaluation_service and hasattr(self.evaluation_service, "refresh_session_score")
+                        and not (self.flow and self.flow.get("scoring_version") == 2)):
                     db.flush()
                     self.evaluation_service.refresh_session_score(db, self.session_id)
                 db.commit()
@@ -2516,7 +2606,17 @@ class VoiceInterviewOrchestrator:
             pause(self.flow)
             self._save_flow()
         await self.cancel_current_generation()
+        if self.flow and self.flow.get("scoring_version") == 2:
+            for item in self.flow["items"]:
+                if item["status"] not in ("completed_covered", "completed_unresolved", "skipped_with_reason"):
+                    item["status"] = "completed_unresolved" if item.get("answers") else "not_asked"
+            self._save_flow()
+        if self._group_score_tasks:
+            await asyncio.gather(*list(self._group_score_tasks), return_exceptions=True)
         persisted = await asyncio.to_thread(self._persist_session_completion)
+        if persisted and self.flow and self.flow.get("scoring_version") == 2 and self.group_judge:
+            from .group_evaluation import score_pending_groups
+            await asyncio.to_thread(score_pending_groups, self.session_factory, self.session_id, self.group_judge)
         if not persisted:
             if self.connection.is_open():
                 await self.connection.send_event({

@@ -221,6 +221,7 @@ def test_jev_turn_judge_uses_typed_system_one_answers() -> None:
         return {"answers": {
             "signal_0": {"type": "score", "score": 2.5, "confidence": 0.9},
             "disposition": {"type": "choice", "choice": "responsive", "confidence": 0.8},
+            "engagement": {"type": "choice", "choice": "discouraged", "confidence": 0.9},
             "no_more": {"type": "noul", "noul": 0.1},
         }}
 
@@ -228,6 +229,8 @@ def test_jev_turn_judge_uses_typed_system_one_answers() -> None:
     result = judge.judge("Bạn dùng cache thế nào?", ["cache"], {}, "Redis", [])
     assert result.signal_scores == {"cache": 2.5}
     assert result.source == "jev"
+    assert result.engagement == "discouraged"
+    assert captured[0]["questions"]["engagement"]["type"] == "choice"
     assert captured[0]["questions"]["signal_0"]["type"] == "score"
     assert captured[0]["questions"]["disposition"]["type"] == "choice"
     assert captured[0]["questions"]["no_more"]["type"] == "noul"
