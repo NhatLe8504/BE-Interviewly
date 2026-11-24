@@ -1107,6 +1107,7 @@ class VoiceInterviewOrchestrator:
     async def _offer_welfare_transition(self) -> None:
         if not self.flow or self.flow.get("pending"):
             return
+        await self.cancel_current_generation(emit_event=False)
         is_last = self.flow["stage_index"] == len(self.flow["stages"]) - 1
         self.flow["pending"] = {
             "id": uuid.uuid4().hex, "stage_version": self.flow["stage_version"],
@@ -1135,6 +1136,7 @@ class VoiceInterviewOrchestrator:
         progress = stage_progress(self.flow)
         if not progress["ready"] and progress["elapsed_seconds"] < progress["target_seconds"]:
             return
+        await self.cancel_current_generation(emit_event=False)
         is_last = self.flow["stage_index"] == len(self.flow["stages"]) - 1
         reason = "ready" if progress["ready"] else "overtime"
         self.flow["pending"] = {
@@ -1406,6 +1408,7 @@ class VoiceInterviewOrchestrator:
         if self.connection.is_open():
             await self.connection.send_event({"type": "stage_transition_deferred"})
         if self.flow and pending and pending["reason"] == "candidate_welfare":
+            await self.cancel_current_generation(emit_event=False)
             next_item = current_item(self.flow)
             self._resolve_next_intent(exclude_used=True)
             await self._emit_question_context()
@@ -1506,28 +1509,29 @@ class VoiceInterviewOrchestrator:
             )
 
     async def cancel_current_generation(self, emit_event: bool = True) -> None:
-        if self.current_generation_id:
-            old_gen_id = self.current_generation_id
+        old_gen_id = self.current_generation_id
+        was_playing = False
+        if old_gen_id:
             self._cancelled_generation_ids.add(old_gen_id)
             self.current_generation_id = None
             was_playing = self._awaiting_playback_id == old_gen_id
             self._awaiting_playback_id = None
 
-            had_task = self._active_task is not None
-            if self._active_task and not self._active_task.done():
-                self._active_task.cancel()
-                try:
-                    await asyncio.wait_for(self._active_task, timeout=0.2)
-                except (asyncio.CancelledError, asyncio.TimeoutError):
-                    pass
-                self._active_task = None
+        had_task = self._active_task is not None
+        if self._active_task and not self._active_task.done():
+            self._active_task.cancel()
+            try:
+                await asyncio.wait_for(self._active_task, timeout=0.5)
+            except (asyncio.CancelledError, asyncio.TimeoutError):
+                pass
+            self._active_task = None
 
-            if emit_event and self.connection.is_open() and (was_playing or had_task):
-                await self.connection.send_event({
-                    "type": VoiceEventType.INTERRUPTED.value,
-                    "generation_id": old_gen_id,
-                    "turn_id": self.current_turn_id,
-                })
+        if emit_event and old_gen_id and self.connection.is_open() and (was_playing or had_task):
+            await self.connection.send_event({
+                "type": VoiceEventType.INTERRUPTED.value,
+                "generation_id": old_gen_id,
+                "turn_id": self.current_turn_id,
+            })
 
     def _build_stage_instructions(
         self,
@@ -2304,6 +2308,7 @@ class VoiceInterviewOrchestrator:
             item = current_item(self.flow)
             if not item:
                 return
+            await self.cancel_current_generation(emit_event=False)
             item["status"] = "skipped_with_reason"
             item["reason"] = "candidate_requested_new_question"
             self.flow["current_item"] = None
