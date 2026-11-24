@@ -13,8 +13,7 @@ from .models.catalog import (
     QuestionSet,
     QuestionSetItem,
 )
-from .models.enums import ExperienceLevel, Language, QuestionType, UserRole, UserStatus
-from .models.user import User
+from .models.enums import ExperienceLevel, Language, QuestionType
 from .models.course import Course, CourseChapter, CourseLesson
 
 
@@ -22,45 +21,7 @@ from .models.course import Course, CourseChapter, CourseLesson
 def seed_default_data(session_factory: Any, hasher: PasswordHasherPort) -> None:
     session = session_factory()
     try:
-        # 1. Seed Default Admin if not present
-        existing_admin = session.execute(
-            select(User).where(User.email == "admin@interviewly.io")
-        ).scalar_one_or_none()
-        if existing_admin is None:
-            admin_user = User(
-                full_name="System Administrator",
-                email="admin@interviewly.io",
-                password_hash=hasher.hash("Admin@123456"),
-                phone="0900000000",
-                role=UserRole.admin,
-                status=UserStatus.active,
-                preferred_language=Language.vi,
-            )
-            session.add(admin_user)
-            session.commit()
-
-        # Ensure huybrox.dev@gmail.com is admin
-        huy_user = session.execute(
-            select(User).where(User.email == "huybrox.dev@gmail.com")
-        ).scalar_one_or_none()
-        if huy_user is not None:
-            if huy_user.role != UserRole.admin or huy_user.status != UserStatus.active:
-                huy_user.role = UserRole.admin
-                huy_user.status = UserStatus.active
-                session.commit()
-        else:
-            huy_user = User(
-                full_name="Huy Dev",
-                email="huybrox.dev@gmail.com",
-                password_hash=hasher.hash("Admin@123456"),
-                role=UserRole.admin,
-                status=UserStatus.active,
-                preferred_language=Language.vi,
-            )
-            session.add(huy_user)
-            session.commit()
-
-        # 2. Check if domains already exist
+        # Check if domains already exist
         has_domain = session.execute(select(JobDomain)).first()
         if has_domain is not None:
             seed_rich_questions_and_sets(session)

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from ...application.auth.ports import StoredUser
 from ...infrastructure.persistence.models.enums import Language, UserRole, UserStatus
@@ -27,7 +27,7 @@ def _to_stored(row: User) -> StoredUser:
 class SqlAlchemyUserRepository:
     def find_by_email(self, session: Any, email: str) -> StoredUser | None:
         row = session.execute(
-            select(User).where(User.email == email),
+            select(User).where(func.lower(User.email) == email.strip().lower()),
         ).scalar_one_or_none()
         return _to_stored(row) if row is not None else None
 

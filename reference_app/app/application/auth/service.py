@@ -66,8 +66,14 @@ class AuthService:
     def login(self, session: Any, command: LoginCommand) -> tuple[str, AuthUser]:
         email = normalize_email(command.email)
         stored = self.users.find_by_email(session, email)
-        if stored is None or not self.hasher.verify(command.password, stored.password_hash):
-            raise AuthError("invalid email or password")
+        if stored is None:
+            raise AuthError("Email hoặc mật khẩu không chính xác.")
+        if stored.password_hash and stored.password_hash.startswith("needs_setup:"):
+            raise AuthError("Tài khoản này được đăng ký bằng Google và chưa có mật khẩu. Vui lòng đăng nhập bằng Google hoặc thiết lập mật khẩu.")
+        if stored.status != "active":
+            raise AuthError("Tài khoản của bạn đã bị khóa hoặc chưa được kích hoạt.")
+        if not self.hasher.verify(command.password, stored.password_hash):
+            raise AuthError("Email hoặc mật khẩu không chính xác.")
         return self.tokens.issue(stored.user_id), to_auth_user(stored)
 
     def get_user(self, session: Any, user_id: int) -> AuthUser:
