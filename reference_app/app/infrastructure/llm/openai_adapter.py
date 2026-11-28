@@ -861,3 +861,9 @@ Trả về DUY NHẤT một JSON hợp lệ:
             "improvements": ["Bổ sung số liệu định lượng vào kết quả."],
             "career_readiness_verdict": "Đạt chuẩn phỏng vấn" if avg_score >= 70 else "Cần rèn luyện thêm",
         }
+
+    def summarize_context(self, messages: list[dict[str, str]]) -> str:
+        """Compress interview conversation context using a short non-streaming completion."""
+        if not self.api_key:
+            return ""
+        return self._chat_completion(messages, max_tokens=240)

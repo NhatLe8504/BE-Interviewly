@@ -29,7 +29,14 @@ from ...infrastructure.llm.prompt_templates import (
     build_follow_up_user_prompt,
 )
 from .text_sanitizer import sanitize_spoken_text
-from .adaptive_flow import create_snapshot, current_item, stage_progress, apply_judgment, advance_stage, skip_remaining, pause, resume, active_elapsed, is_candidate_cannot_answer, warmup_topic
+from .adaptive_flow import create_snapshot, current_item, stage_progress, apply_judgment, advance_stage, skip_remaining, pause, resume, active_elapsed, is_candidate_cannot_answer, warmup_topic, normalize_warmup_item
+from .context_compression import (
+    build_compression_messages,
+    build_structured_rolling_summary,
+    build_structured_stage_summary,
+    ensure_context_memory,
+    recent_qa_pair,
+)
 from .turn_judge import InterviewTurnJudge, TurnJudgment
 from ..interview.intent_composer import QuestionIntentComposer, QuestionIntentContext
 from ..interview.question_selection import QuestionSelectionService
@@ -174,6 +181,11 @@ class VoiceInterviewOrchestrator:
             if row and hasattr(row, "snapshot"):
                 self.flow = row.snapshot
                 pause(self.flow)
+                mem = ensure_context_memory(self.flow)
+                self.stage_summaries.update(mem.get("stage_summaries", {}))
+                for entry in self.flow.get("items", []):
+                    if entry.get("stage") == StageId.WARMUP.value and entry.get("status") == "not_asked":
+                        normalize_warmup_item(entry, self.language)
                 self.current_stage_index = self.flow["stage_index"]
                 self.active_stages = self._resolve_stages(self.flow["stages"])
                 self.total_duration_minutes = self.flow["duration_minutes"]
@@ -258,21 +270,86 @@ class VoiceInterviewOrchestrator:
         return []
 
     def _summarize_warmup_stage(self) -> str:
-        warmup_turns = self.stage_history.get(StageId.WARMUP.value, [])
-        user_texts = [t["content"] for t in warmup_turns if t["role"] == "user"]
-        combined = " ".join(user_texts)[:300]
-        if combined:
-            return f"Ứng viên ứng tuyển vị trí {self.role_name} ({self.level}). Tinh thần cởi mở, phong thái giao tiếp sẵn sàng."
-        return f"Ứng viên sẵn sàng bước vào phần phỏng vấn chuyên môn vị trí {self.role_name}."
+        return build_structured_stage_summary(
+            self.flow, StageId.WARMUP.value, self.role_name, self.level, self.language,
+        )
 
     def _summarize_technical_stage(self) -> str:
-        return f"Ứng viên đã hoàn thành trao đổi các chủ đề phỏng vấn chuyên môn {self.role_name}."
+        return build_structured_stage_summary(
+            self.flow, StageId.TECHNICAL.value, self.role_name, self.level, self.language,
+        )
 
     def _summarize_stage(self, stage_id: str) -> None:
-        if stage_id == StageId.WARMUP.value:
-            self.stage_summaries[StageId.WARMUP.value] = self._summarize_warmup_stage()
-        elif stage_id == StageId.TECHNICAL.value:
-            self.stage_summaries[StageId.TECHNICAL.value] = self._summarize_technical_stage()
+        summary = build_structured_stage_summary(
+            self.flow, stage_id, self.role_name, self.level, self.language,
+        )
+        self.stage_summaries[stage_id] = summary
+        if self.flow:
+            mem = ensure_context_memory(self.flow)
+            mem["stage_summaries"][stage_id] = summary
+            self._save_flow()
+        self._schedule_context_compression(stage_id, is_stage_summary=True)
+
+    def _schedule_context_compression(self, stage_id: str, *, is_stage_summary: bool = False) -> None:
+        if not self.flow:
+            return
+        mem = ensure_context_memory(self.flow)
+        scoped = self.stage_history.get(stage_id, [])
+        if is_stage_summary:
+            structured = build_structured_stage_summary(
+                self.flow, stage_id, self.role_name, self.level, self.language,
+            )
+            previous_summary = mem["stage_summaries"].get(stage_id, "")
+            turns_to_compress = scoped[-8:]
+        else:
+            structured = build_structured_rolling_summary(
+                self.flow, stage_id, scoped, self.language,
+            )
+            mem["rolling_by_stage"][stage_id] = structured
+            mem["last_compressed_turn_by_stage"][stage_id] = self.current_turn_id
+            self._save_flow()
+            previous_summary = structured
+            turns_to_compress = scoped[:-2][-6:] if len(scoped) > 2 else []
+
+        summarizer = getattr(self.llm, "summarize_context", None)
+        if not callable(summarizer) or (not structured and not turns_to_compress):
+            return
+
+        snapshot_turn = self.current_turn_id
+        messages = build_compression_messages(
+            previous_summary=previous_summary,
+            stage_id=stage_id,
+            role_name=self.role_name,
+            language=self.language,
+            structured_snapshot=structured,
+            recent_turns=turns_to_compress,
+        )
+
+        async def _compress_bg() -> None:
+            try:
+                compressed = await asyncio.to_thread(summarizer, messages)
+                clean = " ".join((compressed or "").split()).strip()
+                if not clean or not self.flow:
+                    return
+                cur_mem = ensure_context_memory(self.flow)
+                if is_stage_summary:
+                    cur_mem["stage_summaries"][stage_id] = clean
+                    self.stage_summaries[stage_id] = clean
+                else:
+                    if cur_mem["last_compressed_turn_by_stage"].get(stage_id, 0) > snapshot_turn:
+                        return
+                    cur_mem["rolling_by_stage"][stage_id] = clean
+                    cur_mem["last_compressed_turn_by_stage"][stage_id] = snapshot_turn
+                self._save_flow()
+            except Exception as exc:
+                logging.getLogger("VoiceOrchestrator").debug("Background context compression skipped: %s", exc)
+
+        try:
+            task = asyncio.create_task(_compress_bg())
+            self._background_tasks.add(task)
+            task.add_done_callback(self._background_tasks.discard)
+        except RuntimeError:
+            pass
 
     def _calculate_stage_time_limits(self, total_minutes: int) -> dict[str, int]:
         total_sec = max(300, int(total_minutes * 60))
@@ -978,21 +1055,32 @@ class VoiceInterviewOrchestrator:
 
     @staticmethod
     def _is_transition_agreement(text: str, language: str = "vi") -> bool:
-        clean = text.lower().strip(" .,!?:;\n\t")
+        clean = " ".join(text.lower().strip(" .,!?:;\n\t").split())
         if any(word in clean for word in ("không", "chưa", "not yet", "no ", "but", "nhưng")):
             return False
-        for filler in ("dạ ", "vâng ", "em ", "tôi ", "mình ", "ạ", " rồi", " nhé"):
+        for filler in ("dạ ", "vâng ", "em ", "tôi ", "mình ", "ừm ", "ừ ", "ờ ", "ạ", " rồi", " nhé"):
             if clean.startswith(filler) or clean.endswith(filler):
                 clean = clean.removeprefix(filler).removesuffix(filler).strip(" ,.!?")
         phrases = (
             {"đồng ý", "tôi đồng ý", "sẵn sàng", "tôi sẵn sàng", "dạ vâng", "vâng",
-             "dạ được", "dạ ok", "ok", "okay", "chuyển chặng", "qua phần tiếp theo",
+             "dạ được", "dạ ok", "ok", "okay", "chuyển chặng", "chuyển phần",
+             "xác nhận chuyển phần", "qua phần tiếp theo",
              "chuyển sang phần tiếp theo", "kết thúc phỏng vấn"}
             if language == "vi" else
             {"yes", "i agree", "ready", "i am ready", "next stage", "move on",
              "let's go", "sure", "proceed", "finish the interview"}
         )
-        return clean in phrases
+        if clean in phrases:
+            return True
+        # Handle STT repetitions such as "sẵn sàng sẵn sàng" or "ok ok"
+        for phrase in phrases:
+            if clean == f"{phrase} {phrase}":
+                return True
+        if language == "vi" and any(
+            kw in clean for kw in ("xác nhận chuyển phần", "chuyển sang phần tiếp theo", "qua phần tiếp theo", "chuyển phần")
+        ):
+            return len(clean) < 60
+        return False
 
     async def handle_final_transcript(
         self, text: str, duration_seconds: float = 0.0, turn_id: int | None = None,
@@ -1048,9 +1136,19 @@ class VoiceInterviewOrchestrator:
                     "không bỏ qua", "đừng bỏ qua", "don't skip", "do not skip",
                 ))
                 if pending["reason"] == "candidate_welfare":
-                    wants_to_leave = clean_text.lower().strip(" .,!?:;\n\t") in {
+                    lower_clean = clean_text.lower().strip(" .,!?:;\n\t")
+                    wants_stage_move = (
+                        pending.get("kind") == "stage"
+                        and not any(w in lower_clean for w in ("không chuyển", "ở lại", "tiếp tục phần này", "stay", "keep going"))
+                        and any(phrase in lower_clean for phrase in (
+                            "xác nhận chuyển", "chuyển phần", "chuyển sang phần", "qua phần tiếp",
+                            "chuyển chặng", "next stage", "move on",
+                        ))
+                        and len(clean_text) < 80
+                    )
+                    wants_to_leave = lower_clean in {
                         "không", "không muốn", "thôi", "dừng", "kết thúc", "no", "no thanks", "stop",
-                    } or (explicitly_skips and len(clean_text) < 80)
+                    } or (explicitly_skips and len(clean_text) < 80) or wants_stage_move
                     if wants_to_leave:
                         await self.handle_stage_transition_confirm(pending["id"], pending["stage_version"])
                         return
@@ -1258,8 +1356,12 @@ class VoiceInterviewOrchestrator:
                 return
             action, target = apply_judgment(self.flow, judgment, turn_id, answer)
             self._save_flow()
+            cur_stage_id = self.get_current_stage().id
             if action == "next_item":
                 self._schedule_group_scoring()
+                self._schedule_context_compression(cur_stage_id)
+            elif len(self.stage_history.get(cur_stage_id, [])) > 2:
+                self._schedule_context_compression(cur_stage_id)
             await self._emit_flow_progress()
             if action == "clarify":
                 self._adaptive_probe_target = "clarify_once"
@@ -1687,6 +1789,10 @@ class VoiceInterviewOrchestrator:
                 stage_ctx += f"\nThông tin ứng viên từ vòng Khởi động: {self.stage_summaries[StageId.WARMUP.value]}"
             if cur_stage.id == StageId.CLOSING.value and self.stage_summaries.get(StageId.TECHNICAL.value):
                 stage_ctx += f"\nTóm tắt vòng Kỹ thuật: {self.stage_summaries[StageId.TECHNICAL.value]}"
+            if self.flow:
+                rolling_summary = ensure_context_memory(self.flow)["rolling_by_stage"].get(cur_stage.id, "")
+                if rolling_summary:
+                    stage_ctx += f"\nNgữ cảnh đã nén các lượt trước:\n{rolling_summary}"
             messages.append({"role": "system", "content": stage_ctx})
 
             language_name = INTERVIEW_LANGUAGE_SETTINGS[self.language][0]
@@ -1713,10 +1819,7 @@ class VoiceInterviewOrchestrator:
             })
 
             scoped_history = self.get_scoped_conversation_history()
-            if cur_stage.id == StageId.WARMUP.value:
-                messages.extend([turn for turn in scoped_history if turn["role"] == "user"][-1:])
-            else:
-                messages.extend(scoped_history[-6:])
+            messages.extend(recent_qa_pair(scoped_history))
 
             if next_question_item:
                 bridge = (
@@ -1760,10 +1863,18 @@ class VoiceInterviewOrchestrator:
             elif self.flow and self._adaptive_probe_target and not is_transitioning:
                 instruction = self._adaptive_probe_target
                 self._adaptive_probe_target = None
+                active_item = current_item(self.flow)
+                active_question = ""
+                if active_item:
+                    active_question = (
+                        active_item.get("last_asked_question")
+                        or (warmup_topic(active_item, self.language) if cur_stage.id == StageId.WARMUP.value else active_item.get("question", ""))
+                    )
+                question_anchor = f"\nCâu hỏi hiện tại đang trao đổi: \"{active_question}\"" if active_question else ""
                 if instruction == "clarify_once":
                     messages.append({"role": "system", "content": (
-                        "Ứng viên vừa trả lời khó hiểu. Hỏi lại MỘT lần bằng một câu ngắn, dễ hiểu, "
-                        "bám đúng câu hỏi hiện tại; không đánh giá hay đặt câu hỏi mới."
+                        "Ứng viên vừa trả lời khó hiểu hoặc chưa vào trọng tâm. Hỏi lại MỘT lần bằng một câu ngắn, dễ hiểu, "
+                        f"bám đúng câu hỏi hiện tại; không đánh giá hay đặt câu hỏi sang chủ đề khác.{question_anchor}"
                     )})
                 elif cur_stage.id == StageId.WARMUP.value:
                     messages.append({"role": "system", "content": (
@@ -1771,14 +1882,14 @@ class VoiceInterviewOrchestrator:
                         f"{instruction}. Tiếp lời tự nhiên dựa trên điều họ thực sự vừa nói, "
                         "rồi hỏi MỘT câu ngắn để họ giải thích thêm ở mức tổng quan. Nếu họ chỉ nói 'không' hoặc trả lời ngắn, "
                         "hỏi lại nhẹ nhàng, không cảm ơn như thể đã trả lời xong. Không đòi ví dụ dự án, cách triển khai, số liệu "
-                        "hay kiến thức kỹ thuật; không tự chuyển sang nội dung hoặc chặng khác."
+                        f"hay kiến thức kỹ thuật; không tự chuyển sang nội dung hoặc chặng khác.{question_anchor}"
                     )})
                 else:
                     messages.append({
                         "role": "system",
                         "content": (
                             "Ứng viên vừa trả lời ý hiện tại của câu hỏi.\n"
-                            f"Khía cạnh kỹ thuật cần đào sâu/làm rõ: {instruction}.\n"
+                            f"Khía cạnh kỹ thuật cần đào sâu/làm rõ: {instruction}.{question_anchor}\n"
                             f"Chỉ dẫn:\n"
                             f"1. Phản hồi tự nhiên hoặc ghi nhận nhanh điểm đáng chú ý trong câu trả lời (1 mệnh đề ngắn, tránh lặp lời mở đầu).\n"
                             f"2. Đặt đúng một câu hỏi đào sâu tự nhiên, xoáy thẳng vào khía cạnh còn thiếu ({instruction}) để kiểm tra chiều sâu hiểu biết của ứng viên. Không hỏi sang các ý khác.\n"
@@ -1790,7 +1901,8 @@ class VoiceInterviewOrchestrator:
                     "role": "system",
                     "content": (
                         f"Phần {cur_stage_name} đã trao đổi đầy đủ các nội dung.\n"
-                        f"Đánh giá tích cực ngắn gọn (1 câu) và hỏi ứng viên xem họ đã sẵn sàng chuyển sang phần tiếp theo chưa."
+                        "Ghi nhận ngắn gọn và tự nhiên câu trả lời vừa rồi của ứng viên (1 câu; nếu câu trả lời quá ngắn hoặc chưa rõ thì chỉ nối tiếp lịch sự, tuyệt đối không khen sáo rỗng) "
+                        "rồi hỏi ứng viên xem họ đã sẵn sàng chuyển sang phần tiếp theo chưa."
                     ),
                 })
             elif is_session_finishing:

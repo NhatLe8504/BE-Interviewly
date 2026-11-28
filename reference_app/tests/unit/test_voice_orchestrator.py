@@ -924,3 +924,129 @@ async def test_jev_discouragement_offers_optional_stage_skip() -> None:
     proposal = orch.flow["pending"]
     await orch.handle_stage_transition_confirm(proposal["id"], proposal["stage_version"])
     assert orch.get_current_stage().id == "technical"
+
+
+@pytest.mark.anyio
+async def test_prompt_uses_recent_qa_pair_and_compressed_context_and_anchors_clarify() -> None:
+    class CompressingCapturingLLM(FakeLLM):
+        def __init__(self) -> None:
+            super().__init__("Bạn có thể nói rõ hơn về vai trò của mình không?")
+            self.prompts: list[list[dict[str, str]]] = []
+            self.compress_calls = 0
+
+        async def stream_ai_tokens(self, messages: list[dict[str, str]]) -> AsyncIterator[str]:
+            self.prompts.append(messages)
+            yield self.response_text
+
+        def summarize_context(self, messages: list[dict[str, str]]) -> str:
+            self.compress_calls += 1
+            return "Ứng viên đã giới thiệu kinh nghiệm Python và muốn chuyển sang câu hỏi chuyên môn."
+
+    class ClarifyThenDoneJudge:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def judge(self, question: str, signals: list[str], evidence: dict,
+                  answer: str, context: list[dict[str, str]]) -> TurnJudgment:
+            self.calls += 1
+            if self.calls == 1:
+                return TurnJudgment(disposition="needs_clarification", source="jev")
+            return TurnJudgment({s: 1.0 for s in signals}, disposition="responsive", source="jev")
+
+    llm = CompressingCapturingLLM()
+    orch = VoiceInterviewOrchestrator(
+        session_id=213, connection=FakeVoiceConnection(), tts=FakeTTS(), llm=llm,
+        turn_judge=ClarifyThenDoneJudge(), selected_stages=["warmup", "technical"],
+    )
+    orch.flow = create_snapshot([
+        {"stage": "warmup", "question": "Điều gì khiến bạn quan tâm vị trí này?", "signals": ["motivation"]},
+        {"stage": "technical", "question": "Bạn thiết kế caching thế nào?", "signals": ["cache"]},
+    ], ["warmup", "technical"], 30)
+    await orch.handle_client_ready(response_mode="text")
+    await orch._active_task
+
+    # Reply to T1 greeting -> T3 asks warmup item
+    await orch.handle_final_transcript("Chào bạn, trời đang mưa.", turn_id=orch.current_turn_id)
+    await orch._judgment_task
+    await orch._active_task
+    # T3 prompt must keep the latest assistant + user pair even in warmup!
+    roles_t3 = [m["role"] for m in llm.prompts[-1]]
+    assert "assistant" in roles_t3 and "user" in roles_t3
+
+    # Reply unclear to T3 -> T5 triggers clarify_once and must anchor the active question
+    await orch.handle_final_transcript("À cái đó hơi dài.", turn_id=orch.current_turn_id)
+    await orch._judgment_task
+    await orch._active_task
+    clarify_prompt = llm.prompts[-1][-1]["content"]
+    assert "Câu hỏi hiện tại đang trao đổi" in clarify_prompt
+
+    # Reply clearly -> warmup completes, rolling compression runs, and transition to technical keeps summary
+    await orch.handle_final_transcript("Mình thích bài toán AI của ngân hàng.", turn_id=orch.current_turn_id)
+    await orch._judgment_task
+    await orch._active_task
+    if orch._background_tasks:
+        await asyncio.gather(*list(orch._background_tasks), return_exceptions=True)
+
+    assert llm.compress_calls >= 1
+    assert orch.flow["context_memory"]["rolling_by_stage"].get("warmup")
+
+    # Request transition via voice ("chuyển phần") since warmup items are all done
+    await orch.handle_final_transcript("chuyển phần", turn_id=orch.current_turn_id)
+    await orch._active_task
+    proposal = orch.flow["pending"]
+    assert proposal is not None
+    await orch.handle_stage_transition_confirm(proposal["id"], proposal["stage_version"])
+    await orch._active_task
+    if orch._background_tasks:
+        await asyncio.gather(*list(orch._background_tasks), return_exceptions=True)
+    assert orch.get_current_stage().id == "technical"
+    assert orch.stage_summaries["warmup"]
+    stage_ctx_msg = next(m["content"] for m in llm.prompts[-1] if "Giai đoạn hiện tại:" in m["content"])
+    assert "Thông tin ứng viên từ vòng Khởi động" in stage_ctx_msg
+
+
+@pytest.mark.anyio
+async def test_welfare_confirm_phrase_and_repeated_ready_advance_stage_without_company_dup() -> None:
+    from app.infrastructure.llm.prompt_templates import build_dynamic_warmup_opening_text
+
+    opening = build_dynamic_warmup_opening_text(
+        role="Senior AI Engineer tại MB Bank",
+        level="fresher",
+        persona_name="Marcus Chen",
+        company_name="MB Bank",
+        language="vi",
+        variant_seed=1,
+    )
+    assert opening.count("tại MB Bank") == 1
+
+    class DiscouragedJudge:
+        def judge(self, question: str, signals: list[str], evidence: dict,
+                  answer: str, context: list[dict[str, str]]) -> TurnJudgment:
+            return TurnJudgment(disposition="cannot_answer", engagement="discouraged", source="jev")
+
+    orch = VoiceInterviewOrchestrator(
+        session_id=214, connection=FakeVoiceConnection(), tts=FakeTTS(), llm=FakeLLM(),
+        turn_judge=DiscouragedJudge(), selected_stages=["warmup", "technical"],
+    )
+    orch.flow = create_snapshot([
+        {"stage": "warmup", "question": "Giới thiệu bản thân?", "signals": ["experience"]},
+        {"stage": "technical", "question": "Bạn xử lý cache thế nào?", "signals": ["cache"]},
+    ], ["warmup", "technical"], 30)
+    await orch.handle_client_ready(response_mode="text")
+    await orch._active_task
+
+    # Reply to T1 greeting first so T3 asks the warmup question
+    await orch.handle_final_transcript("Xin chào, hôm nay trời mát.", turn_id=orch.current_turn_id)
+    await orch._judgment_task
+    await orch._active_task
+
+    await orch.handle_final_transcript("Em thấy khó quá.", turn_id=orch.current_turn_id)
+    await orch._judgment_task
+    await orch._active_task
+    assert orch.flow["pending"]["reason"] == "candidate_welfare"
+
+    # Candidate explicitly asks to move to next stage using Vietnamese confirmation phrase
+    await orch.handle_final_transcript("ừm ok xác nhận chuyển phần", turn_id=orch.current_turn_id)
+    await orch._active_task
+    assert orch.get_current_stage().id == "technical"
+    assert orch._is_transition_agreement("sẵn sàng sẵn sàng", "vi") is True
