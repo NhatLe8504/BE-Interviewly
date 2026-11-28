@@ -186,7 +186,7 @@ DEFAULT_VNPAY_RETURN_URL = "http://localhost:3000/subscription/result/success"
 
 # Groq Ultra-Fast LPU Configuration
 DEFAULT_GROQ_KEY = "dummy-groq-key-configured-in-env"
-DEFAULT_GROQ_MODEL = "openai/gpt-oss-120b"
+DEFAULT_GROQ_MODEL = "qwen/qwen3.8-27b"
 DEFAULT_GROQ_BASE_URL = "https://api.groq.com/openai/v1"
 
 # xGate Payment Gateway Config
@@ -208,7 +208,7 @@ class Settings:
     sendgrid_from_email: str = DEFAULT_SENDGRID_FROM_EMAIL
     sendgrid_from_name: str = DEFAULT_SENDGRID_FROM_NAME
     openai_api_key: str = ""
-    openai_model: str = "openai/gpt-oss-120b"
+    openai_model: str = "qwen/qwen3.8-27b"
     openai_base_url: str = "https://api.groq.com/openai/v1"
     redis_url: str = DEFAULT_REDIS_URL
     cloudinary_cloud_name: str = ""

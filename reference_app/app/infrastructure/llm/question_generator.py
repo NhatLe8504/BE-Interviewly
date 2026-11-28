@@ -87,7 +87,7 @@ def generate_interview_questions_with_llm(
     source_value: str = "",
     base_url: str = "https://api.groq.com/openai/v1",
     api_key: str = "",
-    model: str = "openai/gpt-oss-120b",
+    model: str = "qwen/qwen3.8-27b",
     timeout: float = 45.0,
 ) -> list[dict[str, Any]]:
     prompt = build_question_generator_prompt(
@@ -107,9 +107,7 @@ def generate_interview_questions_with_llm(
     if api_key:
         try:
             # Ưu tiên dùng model phù hợp trên Groq
-            chosen_model = model
-            if "gpt-oss-120b" in chosen_model:
-                chosen_model = "openai/gpt-oss-120b"
+            chosen_model = model or "qwen/qwen3.8-27b"
 
             resp = httpx.post(
                 base_url.rstrip("/") + "/chat/completions",

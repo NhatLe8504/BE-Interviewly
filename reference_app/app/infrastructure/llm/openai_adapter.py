@@ -44,12 +44,20 @@ class OpenAILLMAdapter(LLMInterviewerPort, RubricEvaluatorPort, LLMVoiceStreamPo
     def __init__(
         self,
         api_key: str = "",
-        model: str = "openai/gpt-oss-120b",
+        model: str = "qwen/qwen3.8-27b",
         base_url: str = "https://api.groq.com/openai/v1",
     ) -> None:
         self.api_key = api_key
-        self.model = model or "openai/gpt-oss-120b"
+        self.model = model or "qwen/qwen3.8-27b"
         self.base_url = "https://api.groq.com/openai/v1" if api_key.startswith("gsk_") else base_url.rstrip("/")
+
+    def _resolved_model(self) -> str:
+        """Resolve active model name, mapping legacy or empty names to the unified Groq Qwen model."""
+        if self.api_key.startswith("gsk_") and ("deepseek" in self.model or not self.model):
+            return "qwen/qwen3.8-27b"
+        if "deepseek-v4-flash-0731" in self.model:
+            return self.model.replace(":free", "")
+        return self.model or "qwen/qwen3.8-27b"
 
     def generate_first_question(
         self, role: str, level: str, language: str = "vi",
@@ -133,7 +141,7 @@ class OpenAILLMAdapter(LLMInterviewerPort, RubricEvaluatorPort, LLMVoiceStreamPo
         messages.append({"role": "user", "content": prompt})
 
         payload = {
-            "model": "openai/gpt-oss-120b" if self.api_key.startswith("gsk_") and ("deepseek" in self.model or not self.model) else (self.model.replace(":free", "") if "deepseek-v4-flash-0731" in self.model else self.model),
+            "model": self._resolved_model(),
             "messages": messages,
             "stream": True,
             "temperature": 0.7,
@@ -226,7 +234,7 @@ class OpenAILLMAdapter(LLMInterviewerPort, RubricEvaluatorPort, LLMVoiceStreamPo
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
         }
         payload = {
-            "model": "openai/gpt-oss-120b" if self.api_key.startswith("gsk_") else self.model,
+            "model": self._resolved_model(),
             "messages": messages,
             "temperature": 0.1,
             "max_tokens": max_tokens,
@@ -270,7 +278,7 @@ class OpenAILLMAdapter(LLMInterviewerPort, RubricEvaluatorPort, LLMVoiceStreamPo
             "Content-Type": "application/json",
         }
         payload = {
-            "model": "openai/gpt-oss-120b" if self.api_key.startswith("gsk_") and ("deepseek" in self.model or not self.model) else (self.model.replace(":free", "") if "deepseek-v4-flash-0731" in self.model else self.model),
+            "model": self._resolved_model(),
             "messages": messages,
             "stream": True,
             "temperature": 0.7,

@@ -1467,7 +1467,7 @@ def admin_update_user_subscription(
 # --- System Settings & Health Endpoints ---
 
 DEFAULT_SYSTEM_CONFIG = {
-    "ai_model": "openai/gpt-oss-120b",
+    "ai_model": "qwen/qwen3.8-27b",
     "ai_temperature": 0.7,
     "ai_max_tokens": 1500,
     "ai_interviewer_persona": "Chuyên gia phỏng vấn công nghệ cấp cao, phong thái lịch sự, tập trung đào sâu tư duy giải quyết vấn đề và mô hình STAR.",

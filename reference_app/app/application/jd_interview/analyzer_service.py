@@ -60,11 +60,11 @@ class JDAnalyzerService:
     def __init__(
         self,
         api_key: str = "",
-        model: str = "openai/gpt-oss-20b",
+        model: str = "qwen/qwen3.8-27b",
         base_url: str = "https://api.groq.com/openai/v1",
     ) -> None:
         self.api_key = api_key
-        self.model = model or "openai/gpt-oss-120b"
+        self.model = model or "qwen/qwen3.8-27b"
         if api_key.startswith("gsk_"):
             self.base_url = "https://api.groq.com/openai/v1"
         else:

@@ -48,7 +48,7 @@ services:
       CLOUDINARY_URL: ${CLOUDINARY_URL:-}
       SERPER_API_KEY: ${SERPER_API_KEY:-4bbd6abc0f4965b6171fef9a6d69f252ffdb7488}
       GROQ_API_KEY: ${GROQ_API_KEY:-}
-      GROQ_MODEL: ${GROQ_MODEL:-openai/gpt-oss-120b}
+      GROQ_MODEL: ${GROQ_MODEL:-qwen/qwen3.8-27b}
       GROQ_BASE_URL: ${GROQ_BASE_URL:-https://api.groq.com/openai/v1}
       JD_GROQ_RPM: ${JD_GROQ_RPM:-20}
       JD_GROQ_TPM: ${JD_GROQ_TPM:-8000}
@@ -77,7 +77,7 @@ services:
       DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-interviewly}:${POSTGRES_PASSWORD:-interviewly}@db:5432/${POSTGRES_DB:-interviewly}
       REDIS_URL: redis://redis:6379/0
       GROQ_API_KEY: ${GROQ_API_KEY:-}
-      GROQ_MODEL: ${GROQ_MODEL:-openai/gpt-oss-120b}
+      GROQ_MODEL: ${GROQ_MODEL:-qwen/qwen3.8-27b}
       GROQ_BASE_URL: ${GROQ_BASE_URL:-https://api.groq.com/openai/v1}
       JD_GROQ_RPM: ${JD_GROQ_RPM:-20}
       JD_GROQ_TPM: ${JD_GROQ_TPM:-8000}
