@@ -305,3 +305,18 @@ def test_clear_answer_after_clarification_can_be_probed_normally() -> None:
                           1, "Không rõ lắm") == ("clarify", None)
     assert apply_judgment(flow, TurnJudgment({"cache": 2.3}, disposition="responsive", source="jev"),
                           2, "Tôi dùng Redis để cache") == ("probe", "latency")
+
+
+def test_jd_v2_technical_warmup_item_is_normalized_with_matching_signals() -> None:
+    flow = create_snapshot([{
+        "id": "jd-warmup-3",
+        "stage": "warmup",
+        "type": "behavioral",
+        "question": "Bạn thường làm thế nào để phối hợp với các thành viên khi tích hợp mô hình AI vào hệ thống lớn?",
+        "signals": ["Ứng viên mô tả quy trình làm việc theo mô hình DevOps/MLOps.", "Sử dụng CI/CD và unit test."],
+    }], ["warmup", "technical"], 30, allow_generic_fallback=False)
+    warmup = [item for item in flow["items"] if item["stage"] == "warmup"]
+    assert len(warmup) == 1
+    assert "MLOps" not in " ".join(warmup[0]["signals"])
+    assert "CI/CD" not in " ".join(warmup[0]["signals"])
+    assert warmup[0]["type"] == "introduction"

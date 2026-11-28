@@ -59,6 +59,12 @@ _TECH_KEYWORDS = (
     "collections", "generics", "concurrency", "deadlock",
 )
 
+_WARMUP_TECH_TERMS = _TECH_KEYWORDS + (
+    "ci/cd", "ci-cd", "pipeline", "devops", "mlops",
+    "unit test", "kiểm thử", "triển khai mô hình", "tích hợp mô hình",
+    "grpc", "pytorch", "tensorflow", "fastapi", "sonarqube",
+)
+
 _CANNOT_ANSWER_PHRASES = (
     "không biết", "em không biết", "mình không biết", "tôi không biết",
     "con này em không biết", "câu này em không biết", "chưa tìm hiểu",
@@ -67,6 +73,12 @@ _CANNOT_ANSWER_PHRASES = (
     "chuyển sang câu", "em chịu", "chịu thôi", "i don't know", "dont know", "skip this",
     "pass this",
 )
+
+
+def is_technical_warmup_item(question: str, signals: list[str] | None = None) -> bool:
+    """Return True if a warmup question or its expected signals leak technical/process terms."""
+    haystack = " ".join([str(question or ""), *(str(s) for s in (signals or []))]).lower()
+    return any(term in haystack for term in _WARMUP_TECH_TERMS)
 
 
 def is_candidate_cannot_answer(text: str) -> bool:
@@ -82,18 +94,34 @@ def is_candidate_cannot_answer(text: str) -> bool:
     return False
 
 
+def _warmup_slot_index(item: dict[str, Any]) -> int:
+    question = str(item.get("question") or "").lower()
+    strengths = item.get("id") == "warmup-strengths" or any(
+        term in question for term in ("điểm mạnh", "điểm yếu", "strength", "weakness", "động lực", "quan tâm", "lý do", "xung đột")
+    )
+    return int(strengths)
+
+
 def warmup_topic(item: dict[str, Any], language: str = "vi") -> str:
     q = item.get("question")
-    # Normalize legacy or overly technical probes (such as CI/CD, latency, architecture) to conversational warmup
-    if q and any(term in str(q).lower() for term in _TECH_KEYWORDS + ("ci/cd", "ci-cd", "pipeline", "latency")):
+    lang_key = "vi" if language == "vi" else "en"
+    # Normalize legacy or overly technical probes (such as CI/CD, MLOps, DevOps, backend) to conversational warmup
+    if q and is_technical_warmup_item(str(q), item.get("signals")):
         q = None
     if q and item.get("id") not in ("opening-introduction", "warmup-strengths", "fallback-warmup"):
         return str(q)
-    question = str(q or item.get("question") or "").lower()
-    strengths = item.get("id") == "warmup-strengths" or any(
-        term in question for term in ("điểm mạnh", "điểm yếu", "strength", "weakness")
-    )
-    return _WARMUP_TOPICS["vi" if language == "vi" else "en"][int(strengths)]
+    slot = _warmup_slot_index(item)
+    return _WARMUP_TOPICS[lang_key][slot]
+
+
+def normalize_warmup_item(item: dict[str, Any], language: str = "vi") -> None:
+    """Ensure a warmup item's question and grading signals are both non-technical."""
+    lang_key = "vi" if language == "vi" else "en"
+    if is_technical_warmup_item(str(item.get("question") or ""), item.get("signals")):
+        slot = _warmup_slot_index(item)
+        item["question"] = _WARMUP_TOPICS[lang_key][slot]
+        item["signals"] = _WARMUP_SIGNALS[lang_key][slot][:]
+        item["type"] = "introduction"
 
 
 def create_snapshot(script_items: list[dict[str, Any]], stages: list[str], duration_minutes: int, language: str = "vi", allow_generic_fallback: bool = True) -> dict[str, Any]:
@@ -127,7 +155,7 @@ def create_snapshot(script_items: list[dict[str, Any]], stages: list[str], durat
         signals = [str(signal).strip()[:160] for signal in raw_signals[:6] if str(signal).strip()]
         item_id = str(raw.get("id") or f"jd-{index}")
 
-        items.append({
+        entry = {
             "id": item_id, "stage": stage, "question": question,
             "type": str(raw.get("type") or raw.get("subtype") or raw.get("section_type", "technical")),
             "signals": signals or ["Answer addresses the question with a concrete example"],
@@ -136,7 +164,10 @@ def create_snapshot(script_items: list[dict[str, Any]], stages: list[str], durat
             "follow_up_probes": raw.get("follow_up_probes", []),
             "required": raw.get("required", True) is not False, "status": "not_asked",
             "evidence": {}, "answers": [], "probes": 0,
-        })
+        }
+        if stage == "warmup":
+            normalize_warmup_item(entry, language)
+        items.append(entry)
 
     # Only append generic opening questions if allowed AND no custom warmup was supplied
     if allow_generic_fallback and "warmup" in active and not has_custom_warmup:

@@ -185,3 +185,55 @@ def test_large_pool_uses_job_profession_and_unique_batch_questions(monkeypatch) 
     }
     assert set(domains) == {"Phát triển phần mềm / AI"}
     assert all(len({item.question_text for item in items}) == len(items) for items in pools.values())
+
+
+def test_warmup_filter_rejects_devops_mlops_and_prompt_forbids_technical_signals() -> None:
+    from app.application.jd_interview.prompts import build_stage_pool_question_prompt
+    from app.application.jd_interview.question_generator import _is_warmup_clean
+
+    prompt = build_stage_pool_question_prompt(
+        role="Senior AI Engineer",
+        seniority="fresher",
+        industry="Phát triển phần mềm / AI",
+        stage_key="warmup",
+        subtypes=["introduction"],
+        question_count=5,
+        difficulty=1,
+        responsibilities=["Triển khai gRPC"],
+        required_skills=["CI/CD", "MLOps"],
+        domain_knowledge=["Ngân hàng"],
+        evidence=[{"id": "ev_1", "quote": "AI Engineer", "section": "Title"}],
+        constraints=[],
+        language="vi",
+    )
+    assert "CI/CD" in prompt and "MLOps" in prompt and "TUYỆT ĐỐI KHÔNG" in prompt
+
+    leaked = ScriptItem(
+        order_index=1,
+        section_type="introduction",
+        competency_name="Teamwork",
+        question_text="Bạn phối hợp với team như thế nào khi tích hợp mô hình AI?",
+        rationale="Teamwork",
+        difficulty=2,
+        expected_signals=["Mô tả quy trình DevOps/MLOps", "Sử dụng CI/CD"],
+        red_flags=[],
+        stage_key="warmup",
+        subtype="behavioral",
+        jd_evidence_ids=["ev_1"],
+    )
+    assert _is_warmup_clean(leaked) is False
+
+    clean = ScriptItem(
+        order_index=2,
+        section_type="introduction",
+        competency_name="Giới thiệu",
+        question_text="Điều gì khiến bạn muốn ứng tuyển vị trí AI Engineer tại công ty?",
+        rationale="Động lực",
+        difficulty=1,
+        expected_signals=["Nêu rõ lý do quan tâm tới vị trí"],
+        red_flags=[],
+        stage_key="warmup",
+        subtype="introduction",
+        jd_evidence_ids=["ev_1"],
+    )
+    assert _is_warmup_clean(clean) is True

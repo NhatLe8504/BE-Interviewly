@@ -34,6 +34,22 @@ logger = logging.getLogger(__name__)
 JD_POOL_TARGETS = {"warmup": 5, "technical": 15, "closing": 5}
 JD_BATCH_SIZE = 5
 
+_WARMUP_FORBIDDEN_RE = re.compile(
+    r"\b(sql|api|database|architecture|thuật toán|cơ sở dữ liệu|ci/cd|ci-cd|devops|mlops|"
+    r"grpc|docker|kubernetes|k8s|redis|kafka|microservice|pipeline|unit\s*test|kiểm thử|"
+    r"triển khai mô hình|tích hợp mô hình|latency|throughput|backend|frontend|sonarqube|"
+    r"pytorch|tensorflow|fastapi|urlsession|combine)\b",
+    re.IGNORECASE,
+)
+
+
+def _is_warmup_clean(item: ScriptItem) -> bool:
+    """Return True if a warmup item stays strictly non-technical in subtype, question, and signals."""
+    if item.subtype not in ("introduction", "behavioral"):
+        return False
+    haystack = " ".join([item.question_text, *(item.expected_signals or [])])
+    return not _WARMUP_FORBIDDEN_RE.search(haystack)
+
 
 def _is_semantically_duplicate(q1: str, q2: str, threshold: float = 0.9) -> bool:
     norm1 = re.sub(r"[^\w\s]", "", q1.lower()).strip()
@@ -111,7 +127,7 @@ class ParallelQuestionGenerator:
         on_question: Callable[[ScriptItem], Awaitable[None]] | None = None,
     ) -> list[ScriptItem]:
         subtypes = {
-            "warmup": ["introduction", "behavioral"],
+            "warmup": ["introduction"],
             "technical": ["domain_knowledge", "scenario", "behavioral"],
             "closing": ["closing"],
         }.get(stage_key, ["domain_knowledge"])
@@ -134,7 +150,10 @@ class ParallelQuestionGenerator:
 
         focus_items = responsibilities + required_skills + domain_knowledge
         if stage_key == "warmup":
-            focus = ("self-introduction, motivation and career path" if batch_index == 0 else "team collaboration and a gentle past behavioral example")
+            focus = (
+                "self-introduction, career background overview, motivation for applying, "
+                "personal strengths, and general teamwork style (NO technical tools or processes)"
+            )
         elif stage_key == "closing":
             focus = "expectations, reflection and candidate questions"
         else:
@@ -259,17 +278,27 @@ class ParallelQuestionGenerator:
         templates_by_stage: dict[str, list[dict[str, Any]]] = {
             "warmup": [
                 {
-                    "q": f"Chào bạn! Bạn hãy giới thiệu ngắn gọn về hành trình làm việc và những kinh nghiệm thực tế giúp bạn tự tin ứng tuyển vị trí {role} ({seniority})?",
+                    "q": f"Chào bạn! Bạn hãy giới thiệu ngắn gọn về hành trình làm việc và những kinh nghiệm tổng quan giúp bạn tự tin ứng tuyển vị trí {role} ({seniority})?",
                     "r": "Đánh giá phong thái mở đầu, khả năng tóm tắt thế mạnh cá nhân phù hợp với JD.",
                     "subtype": "introduction",
-                    "diff": 2,
+                    "diff": 1,
                     "ev_ids": [ev_id_1],
-                    "signals": ["Trình bày súc tích trong 2 phút", "Nêu bật các kinh nghiệm liên quan trực tiếp đến vai trò", "Định hướng phát triển rõ ràng"],
+                    "signals": ["Trình bày súc tích nền tảng học vấn và kinh nghiệm liên quan", "Định hướng phát triển rõ ràng"],
                     "red_flags": ["Kể lể lan man không liên quan vị trí ứng tuyển", "Không nắm rõ vai trò mình đã làm"],
-                    "probes": ["Điểm gì trong công việc trước đây khiến bạn cảm thấy tự hào nhất?", "Lý do bạn chọn ứng tuyển vào vai trò này là gì?"],
+                    "probes": ["Điều gì trong công việc trước đây khiến bạn cảm thấy tự hào nhất?", "Lý do bạn chọn ứng tuyển vào vai trò này là gì?"],
                 },
                 {
-                    "q": f"Đối với vị trí {role} tại tổ chức của chúng tôi, bạn nhận thấy đâu là điểm mạnh lớn nhất của mình và điểm nào bạn mong muốn hoàn thiện thêm?",
+                    "q": f"Điều gì khiến bạn quan tâm đến vị trí {role} và mong muốn đồng hành cùng đội ngũ của chúng tôi?",
+                    "r": "Đánh giá động lực ứng tuyển và mức độ tìm hiểu của ứng viên về vai trò.",
+                    "subtype": "introduction",
+                    "diff": 1,
+                    "ev_ids": [ev_id_1],
+                    "signals": ["Thể hiện lý do quan tâm rõ ràng tới vị trí", "Mục tiêu cá nhân phù hợp với định hướng công việc"],
+                    "red_flags": ["Không rõ lý do ứng tuyển hoặc trả lời chung chung"],
+                    "probes": ["Bạn kỳ vọng điều gì nhất trong môi trường làm việc mới?"],
+                },
+                {
+                    "q": f"Đối với vị trí {role}, bạn nhận thấy đâu là điểm mạnh lớn nhất của mình và điểm nào bạn mong muốn hoàn thiện thêm?",
                     "r": "Kiểm tra mức độ tự nhận thức và độ chuẩn bị tâm lý của ứng viên.",
                     "subtype": "introduction",
                     "diff": 2,
@@ -277,6 +306,26 @@ class ParallelQuestionGenerator:
                     "signals": ["Nhận thức rõ thế mạnh cá nhân", "Cầu tiến, có kế hoạch bù đắp khoảng trống kỹ năng"],
                     "red_flags": ["Tự phụ hoặc hoàn toàn không biết điểm yếu của bản thân"],
                     "probes": ["Bạn đã có kế hoạch cụ thể nào để phát triển kỹ năng đó chưa?"],
+                },
+                {
+                    "q": "Trong môi trường làm việc nhóm, bạn thường thích phong cách phối hợp và giao tiếp với đồng nghiệp như thế nào?",
+                    "r": "Tìm hiểu phong cách giao tiếp và mức độ hòa nhập văn hóa đội ngũ.",
+                    "subtype": "introduction",
+                    "diff": 1,
+                    "ev_ids": [ev_id_1],
+                    "signals": ["Chia sẻ rõ phong cách giao tiếp và hợp tác", "Thể hiện tinh thần cởi mở, lắng nghe"],
+                    "red_flags": ["Thụ động hoặc khó hợp tác với người khác"],
+                    "probes": ["Bạn thấy điều gì giúp một nhóm làm việc ăn ý nhất?"],
+                },
+                {
+                    "q": "Mục tiêu nghề nghiệp của bạn trong 1 đến 2 năm tới là gì và vị trí này đóng vai trò như thế nào trong lộ trình đó?",
+                    "r": "Đánh giá tầm nhìn và cam kết gắn bó của ứng viên.",
+                    "subtype": "introduction",
+                    "diff": 1,
+                    "ev_ids": [ev_id_1],
+                    "signals": ["Nêu được mục tiêu phát triển rõ ràng", "Liên kết được mục tiêu với vị trí ứng tuyển"],
+                    "red_flags": ["Không có định hướng rõ ràng"],
+                    "probes": ["Kỹ năng nào bạn muốn ưu tiên trau dồi nhất sắp tới?"],
                 },
             ],
             "technical": [
@@ -389,8 +438,7 @@ class ParallelQuestionGenerator:
         async def accept_question(stage: str, batch_index: int, item: ScriptItem) -> None:
             if len(pools[stage]) >= min(JD_POOL_TARGETS[stage], (batch_index + 1) * JD_BATCH_SIZE):
                 return
-            if stage == "warmup" and (item.subtype not in ("introduction", "behavioral") or re.search(
-                r"\b(sql|api|database|architecture|thuật toán|cơ sở dữ liệu)\b", item.question_text, re.IGNORECASE)):
+            if stage == "warmup" and not _is_warmup_clean(item):
                 return
             if any(_is_semantically_duplicate(item.question_text, existing, threshold=0.75)
                    for existing in accepted_questions):
@@ -428,7 +476,7 @@ class ParallelQuestionGenerator:
             remaining = max(0, min(count, (index + 1) * JD_BATCH_SIZE - before_count))
             items = await generate_batch(stage, index, remaining) if remaining else []
             for item in items:
-                if stage == "warmup" and (item.subtype not in ("introduction", "behavioral") or re.search(r"\b(sql|api|database|architecture|thuật toán|cơ sở dữ liệu)\b", item.question_text, re.IGNORECASE)):
+                if stage == "warmup" and not _is_warmup_clean(item):
                     continue
                 if not any(_is_semantically_duplicate(item.question_text, existing, threshold=0.75) for existing in accepted_questions):
                     pools[stage].append(item)

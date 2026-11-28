@@ -84,12 +84,13 @@ def build_stage_pool_question_prompt(
     stage_descriptions = {
         "warmup": (
             "Chặng Khởi động (Warm-up / Mở đầu): "
-            "Thiết kế các câu hỏi mở đầu nhằm tạo tâm lý thoải mái, tìm hiểu tổng quan background, "
-            "kinh nghiệm làm việc gần đây và lý do ứng tuyển vị trí này. "
-            "Gồm 5 góc hỏi khác nhau: chào hỏi/giới thiệu, động lực ứng tuyển, kinh nghiệm liên quan ở mức tổng quan, "
-            "cách hợp tác với đồng đội và một tình huống hành vi nhẹ trong quá khứ. "
-            "Subtype introduction hoặc behavioral; behavioral chỉ hỏi cách ứng xử, không hỏi giải pháp kỹ thuật. "
-            "TUYỆT ĐỐI KHÔNG hỏi công cụ, kiến trúc, SQL, quy trình kỹ thuật hay kiến thức chuyên môn sâu ở chặng này."
+            "Thiết kế các câu hỏi làm quen nhẹ nhàng nhằm tạo tâm lý thoải mái, tìm hiểu tổng quan nền tảng, "
+            "lý do ứng tuyển vị trí này, định hướng phát triển và điểm mạnh/điểm muốn cải thiện. "
+            "Gồm 5 góc hỏi nhẹ: giới thiệu bản thân/hành trình làm việc, động lực ứng tuyển công ty/vị trí, "
+            "kinh nghiệm liên quan ở mức khái quát, thế mạnh & mục tiêu cá nhân, và phong cách làm việc chung. "
+            "Subtype BẮT BUỘC là 'introduction'. "
+            "TUYỆT ĐỐI CẤM đưa thuật ngữ kỹ thuật chuyên sâu, công cụ, kiến trúc, CI/CD, MLOps, DevOps, SQL, API, "
+            "quy trình triển khai hệ thống hay bài toán xử lý lỗi vào CẢ `question_text` LẪN `expected_signals` và `sample_good_answer`."
         ),
         "technical": (
             f"Chặng Chuyên môn (Technical / Core Competency): "
@@ -116,6 +117,46 @@ def build_stage_pool_question_prompt(
 
     resp_str = ", ".join(responsibilities[:6]) if responsibilities else role
     skills_str = ", ".join(required_skills[:6]) if required_skills else "Năng lực chuyên môn theo JD"
+
+    if stage_key == "warmup":
+        return f"""Bạn là Trưởng ban phỏng vấn thân thiện cho vị trí {role} ({seniority}) trong lĩnh vực {industry}.
+Nhiệm vụ: Thiết kế bộ câu hỏi Khởi động (WARMUP) gồm {question_count} câu hỏi.
+{lang_instruction}
+
+MỤC TIÊU PHẦN THI:
+{stage_descriptions['warmup']}
+
+BỐI CẢNH CƠ BẢN:
+- Vị trí: {role} ({seniority})
+- Ràng buộc và bối cảnh công ty: {', '.join(constraints[:4]) if constraints else 'Không có'}
+- Bằng chứng tham chiếu:
+{evidence_summary}
+
+QUY TẮC BẮT BUỘC CHO WARMUP:
+1. Chỉ hỏi về giới thiệu bản thân, động lực ứng tuyển, mục tiêu nghề nghiệp, điểm mạnh/điểm cần cải thiện hoặc phong cách phối hợp chung ở mức nhẹ nhàng.
+2. TUYỆT ĐỐI KHÔNG nhắc tới công nghệ, framework, CI/CD, MLOps, DevOps, gRPC, SQL, API, kiến trúc hay quy trình triển khai trong cả `question_text` lẫn `expected_signals`.
+3. `expected_signals` chỉ kiểm tra mức độ rõ ràng, động lực và sự phù hợp tổng quan (tối đa 2-3 tiêu chí đơn giản).
+4. Mỗi câu hỏi liên kết với một `jd_evidence_ids` có trong danh sách bằng chứng ở trên.
+5. Trả về DUY NHẤT một chuỗi JSON hợp lệ theo định dạng:
+{{
+  "stage_key": "warmup",
+  "questions": [
+    {{
+      "competency_name": "Giới thiệu & Động lực ứng tuyển",
+      "question_text": "Nội dung câu hỏi khởi động nhẹ nhàng, tự nhiên",
+      "rationale": "Mục đích làm quen, tạo tâm lý thoải mái cho ứng viên",
+      "difficulty": 1,
+      "stage_key": "warmup",
+      "subtype": "introduction",
+      "jd_evidence_ids": ["ev_1"],
+      "expected_signals": ["Giới thiệu rõ nét về nền tảng và định hướng của bản thân", "Thể hiện sự quan tâm thực sự tới vị trí"],
+      "red_flags": ["Trả lời quá hời hợt hoặc không nắm rõ vị trí mình ứng tuyển"],
+      "sample_good_answer": "Gợi ý câu trả lời ngắn gọn, chân thành",
+      "follow_up_probes": ["Điều gì khiến bạn hào hứng nhất với vai trò này?"],
+      "source": "generated"
+    }}
+  ]
+}}"""
 
     return f"""Bạn là Trưởng ban phỏng vấn giàu kinh nghiệm tuyển dụng cho vị trí {role} ({seniority}) theo chuyên môn {industry}.
 Nhiệm vụ: Thiết kế bộ câu hỏi cho chặng: [{stage_key.upper()}].
