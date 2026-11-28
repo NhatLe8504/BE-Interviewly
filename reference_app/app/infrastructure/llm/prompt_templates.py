@@ -115,8 +115,9 @@ def build_dynamic_warmup_opening_text(
     
     clean_company = company_name.strip() if company_name else ""
     is_generic = any(bad in clean_company.lower() for bad in ("job description", "mô tả", "jd custom", "theo"))
-    company_phrase = f" tại {clean_company}" if clean_company and not is_generic else ""
-    company_phrase_en = f" at {clean_company}" if clean_company and not is_generic else ""
+    already_in_role = bool(clean_company) and clean_company.lower() in (role or "").lower()
+    company_phrase = f" tại {clean_company}" if clean_company and not is_generic and not already_in_role else ""
+    company_phrase_en = f" at {clean_company}" if clean_company and not is_generic and not already_in_role else ""
 
     if language == "vi":
         icebreakers = [
