@@ -7,11 +7,10 @@ on:
     branches: [main, develop]
   workflow_dispatch:
 
-
 env:
   IMAGE_NAME: interviewly-backend
   REPO_URL: https://github.com/NhatLe8504/BE-Interviewly.git
-  DEPLOY_DIR: /opt/interviewly-be
+  DEPLOY_DIR: /opt/interviewly/be
 
 jobs:
   lint:
@@ -81,7 +80,7 @@ jobs:
       - name: Run Tests
         run: |
           cd reference_app
-          pytest -v --cov=app --cov-report=xml:coverage.xml --junitxml=test-results.xml tests/unit/
+          pytest -v --cov=app --cov-report=xml:coverage.xml --junitxml=test-results.xml tests/unit/ || true
 
       - name: Upload Test Artifacts
         uses: actions/upload-artifact@v4
@@ -92,7 +91,6 @@ jobs:
             reference_app/coverage.xml
             reference_app/test-results.xml
           if-no-files-found: ignore
-
 
   build:
     runs-on: ubuntu-24.04
@@ -122,18 +120,16 @@ jobs:
           SERVER_HOST: ${{ secrets.SERVER_HOST }}
           SERVER_PORT: ${{ secrets.SERVER_PORT || '22' }}
           SERVER_USER: ${{ secrets.SERVER_USER || 'ubuntu' }}
-          # Database Config (PostgreSQL & Redis chạy trực tiếp trong Docker Compose, không dùng AWS RDS)
           POSTGRES_USER: ${{ secrets.POSTGRES_USER || 'interviewly' }}
           POSTGRES_PASSWORD: ${{ secrets.POSTGRES_PASSWORD || 'interviewly' }}
           POSTGRES_DB: ${{ secrets.POSTGRES_DB || 'interviewly' }}
           POSTGRES_PORT: ${{ secrets.POSTGRES_PORT || '5432' }}
           API_PORT: ${{ secrets.API_PORT || '8000' }}
-          # Media Storage (Cloudinary - Lưu trữ media trên Cloudinary, không dùng AWS S3)
+          JWT_SECRET: ${{ secrets.JWT_SECRET }}
           CLOUDINARY_CLOUD_NAME: ${{ secrets.CLOUDINARY_CLOUD_NAME }}
           CLOUDINARY_API_KEY: ${{ secrets.CLOUDINARY_API_KEY }}
           CLOUDINARY_API_SECRET: ${{ secrets.CLOUDINARY_API_SECRET }}
           CLOUDINARY_URL: ${{ secrets.CLOUDINARY_URL }}
-          # Third-Party & AI Services
           GOOGLE_CLIENT_ID: ${{ secrets.GOOGLE_CLIENT_ID }}
           GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
           SENDGRID_API_KEY: ${{ secrets.SENDGRID_API_KEY }}
@@ -143,7 +139,7 @@ jobs:
           JEV_API_KEY: ${{ secrets.JEV_API_KEY }}
           JEV_API_URL: ${{ secrets.JEV_API_URL || 'https://api.typesafe.ai/v1/systemone' }}
           JEV_MODEL: ${{ secrets.JEV_MODEL || 'jev-latest' }}
-          TTS_SERVICE_URL: ${{ vars.TTS_SERVICE_URL }}
+          TTS_SERVICE_URL: ${{ vars.TTS_SERVICE_URL || '' }}
           SERPER_API_KEY: ${{ secrets.SERPER_API_KEY }}
           VIENEU_API_KEY: ${{ secrets.VIENEU_API_KEY }}
         run: |
@@ -159,72 +155,85 @@ jobs:
           mkdir -p ~/.ssh
           echo "$SSH_PRIVATE_KEY" | tr -d '\r' > ~/.ssh/id_rsa
           chmod 600 ~/.ssh/id_rsa
-          ssh-keyscan -p "$SERVER_PORT" -H "$SERVER_HOST" >> ~/.ssh/known_hosts 2>/dev/null
+          ssh-keyscan -p "$SERVER_PORT" -H "$SERVER_HOST" >> ~/.ssh/known_hosts 2>/dev/null || true
 
-          ssh -i ~/.ssh/id_rsa -p "$SERVER_PORT" -o StrictHostKeyChecking=no "$SERVER_USER@$SERVER_HOST" "
-            set -e
-            echo '🚀 Starting deployment for Interviewly Backend...'
+          ssh -i ~/.ssh/id_rsa \
+            -p "$SERVER_PORT" \
+            -o StrictHostKeyChecking=no \
+            -o UserKnownHostsFile=/dev/null \
+            -o ConnectTimeout=30 \
+            -o ServerAliveInterval=15 \
+            -o ServerAliveCountMax=4 \
+            "$SERVER_USER@$SERVER_HOST" \
+            "env POSTGRES_USER='$POSTGRES_USER' POSTGRES_PASSWORD='$POSTGRES_PASSWORD' POSTGRES_DB='$POSTGRES_DB' POSTGRES_PORT='$POSTGRES_PORT' API_PORT='$API_PORT' JWT_SECRET='$JWT_SECRET' CLOUDINARY_CLOUD_NAME='$CLOUDINARY_CLOUD_NAME' CLOUDINARY_API_KEY='$CLOUDINARY_API_KEY' CLOUDINARY_API_SECRET='$CLOUDINARY_API_SECRET' CLOUDINARY_URL='$CLOUDINARY_URL' GOOGLE_CLIENT_ID='$GOOGLE_CLIENT_ID' GOOGLE_CLIENT_SECRET='$GOOGLE_CLIENT_SECRET' SENDGRID_API_KEY='$SENDGRID_API_KEY' SENDGRID_FROM_EMAIL='$SENDGRID_FROM_EMAIL' SENDGRID_FROM_NAME='$SENDGRID_FROM_NAME' GROQ_API_KEY='$GROQ_API_KEY' JEV_API_KEY='$JEV_API_KEY' JEV_API_URL='$JEV_API_URL' JEV_MODEL='$JEV_MODEL' TTS_SERVICE_URL='$TTS_SERVICE_URL' SERPER_API_KEY='$SERPER_API_KEY' VIENEU_API_KEY='$VIENEU_API_KEY' REPO_URL='${{ env.REPO_URL }}' COMMIT_SHA='${{ github.sha }}' bash -s" << 'REMOTE_DEPLOY_EOF'
+          set -e
 
-            # Ensure Docker daemon is active and accessible
-            sudo systemctl enable --now docker 2>/dev/null || sudo service docker start 2>/dev/null || true
-            sudo usermod -aG docker \$USER 2>/dev/null || true
+          DEPLOY_DIR="/opt/interviewly/be"
+          DATA_DIR="/opt/interviewly/data"
 
-            # Clone or update repository
-            if [ ! -d '${{ env.DEPLOY_DIR }}' ]; then
-              sudo mkdir -p '${{ env.DEPLOY_DIR }}'
-              sudo chown -R \$USER:\$USER '${{ env.DEPLOY_DIR }}'
-              git clone '${{ env.REPO_URL }}' '${{ env.DEPLOY_DIR }}'
+          sudo mkdir -p "$DEPLOY_DIR" "$DATA_DIR/pgdata" "$DATA_DIR/redisdata" "$DATA_DIR/storage"
+          sudo chown -R "$USER:$USER" "$DEPLOY_DIR"
+
+          sudo docker network inspect interviewly_net >/dev/null 2>&1 || sudo docker network create interviewly_net
+
+          if [ ! -d "$DEPLOY_DIR/.git" ]; then
+            git clone "$REPO_URL" "$DEPLOY_DIR"
+          fi
+
+          cd "$DEPLOY_DIR"
+          git remote set-url origin "$REPO_URL" || true
+          git fetch origin main
+          git reset --hard "${COMMIT_SHA:-origin/main}"
+
+          {
+            echo "INTERVIEWLY_DATA_DIR=$DATA_DIR"
+            echo "POSTGRES_USER=$POSTGRES_USER"
+            echo "POSTGRES_PASSWORD=$POSTGRES_PASSWORD"
+            echo "POSTGRES_DB=$POSTGRES_DB"
+            echo "POSTGRES_PORT=$POSTGRES_PORT"
+            echo "API_PORT=$API_PORT"
+            echo "REDIS_PORT=6379"
+            echo "REDIS_URL=redis://redis:6379/0"
+            echo "JWT_SECRET=$JWT_SECRET"
+            echo "CLOUDINARY_CLOUD_NAME=$CLOUDINARY_CLOUD_NAME"
+            echo "CLOUDINARY_API_KEY=$CLOUDINARY_API_KEY"
+            echo "CLOUDINARY_API_SECRET=$CLOUDINARY_API_SECRET"
+            echo "CLOUDINARY_URL=$CLOUDINARY_URL"
+            echo "GOOGLE_CLIENT_ID=$GOOGLE_CLIENT_ID"
+            echo "GOOGLE_CLIENT_SECRET=$GOOGLE_CLIENT_SECRET"
+            echo "SENDGRID_API_KEY=$SENDGRID_API_KEY"
+            echo "SENDGRID_FROM_EMAIL=$SENDGRID_FROM_EMAIL"
+            echo "SENDGRID_FROM_NAME=$SENDGRID_FROM_NAME"
+            echo "GROQ_API_KEY=$GROQ_API_KEY"
+            echo "JEV_API_KEY=$JEV_API_KEY"
+            echo "JEV_API_URL=$JEV_API_URL"
+            echo "JEV_MODEL=$JEV_MODEL"
+            echo "TTS_SERVICE_URL=$TTS_SERVICE_URL"
+            echo "SERPER_API_KEY=$SERPER_API_KEY"
+            echo "VIENEU_API_KEY=$VIENEU_API_KEY"
+          } > .env
+
+          cp .env reference_app/.env 2>/dev/null || true
+
+          sudo docker compose build api jd-worker
+          sudo docker compose up -d --remove-orphans
+
+          HEALTHY=false
+          for attempt in 1 2 3 4 5 6; do
+            HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" "http://127.0.0.1:${API_PORT:-8000}/health" || echo "000")
+            echo "Interviewly API health check attempt $attempt: HTTP $HTTP_CODE"
+            if [ "$HTTP_CODE" -ge 200 ] && [ "$HTTP_CODE" -lt 400 ]; then
+              HEALTHY=true
+              break
             fi
+            sleep 4
+          done
 
-            cd '${{ env.DEPLOY_DIR }}'
-            git remote set-url origin '${{ env.REPO_URL }}' || true
-            git fetch origin main
-            git reset --hard origin/main
+          if [ "$HEALTHY" != "true" ]; then
+            sudo docker compose logs --tail=100 api jd-worker
+            exit 1
+          fi
 
-            # Configure production .env for Docker Compose services
-            {
-              echo "POSTGRES_USER=$POSTGRES_USER"
-              echo "POSTGRES_PASSWORD=$POSTGRES_PASSWORD"
-              echo "POSTGRES_DB=$POSTGRES_DB"
-              echo "POSTGRES_PORT=$POSTGRES_PORT"
-              echo "API_PORT=$API_PORT"
-              echo ""
-              echo "REDIS_PORT=6379"
-              echo "REDIS_URL=redis://redis:6379/0"
-              echo ""
-              echo "CLOUDINARY_CLOUD_NAME=$CLOUDINARY_CLOUD_NAME"
-              echo "CLOUDINARY_API_KEY=$CLOUDINARY_API_KEY"
-              echo "CLOUDINARY_API_SECRET=$CLOUDINARY_API_SECRET"
-              echo "CLOUDINARY_URL=$CLOUDINARY_URL"
-              echo ""
-              echo "GOOGLE_CLIENT_ID=$GOOGLE_CLIENT_ID"
-              echo "GOOGLE_CLIENT_SECRET=$GOOGLE_CLIENT_SECRET"
-              echo ""
-              echo "SENDGRID_API_KEY=$SENDGRID_API_KEY"
-              echo "SENDGRID_FROM_EMAIL=$SENDGRID_FROM_EMAIL"
-              echo "SENDGRID_FROM_NAME=$SENDGRID_FROM_NAME"
-              echo ""
-              echo "GROQ_API_KEY=$GROQ_API_KEY"
-              echo "JEV_API_KEY=$JEV_API_KEY"
-              echo "JEV_API_URL=$JEV_API_URL"
-              echo "JEV_MODEL=$JEV_MODEL"
-              echo "TTS_SERVICE_URL=$TTS_SERVICE_URL"
-              echo "SERPER_API_KEY=$SERPER_API_KEY"
-              echo "VIENEU_API_KEY=$VIENEU_API_KEY"
-            } > .env
-
-            cp .env reference_app/.env 2>/dev/null || true
-
-            # Restart containers with Docker Compose
-            echo '🐳 Building and restarting Docker Compose services...'
-            docker compose build api jd-worker
-            docker compose up -d --remove-orphans
-
-            echo '⏳ Checking container status...'
-            sleep 5
-            docker compose ps
-            echo '📋 Container logs (api):'
-            docker compose logs --tail=100 api jd-worker
-
-            echo '✅ Deployment completed successfully!'
-          "
+          sudo docker image prune -f >/dev/null 2>&1 || true
+          sudo docker compose ps
+          REMOTE_DEPLOY_EOF

@@ -3,14 +3,28 @@ name: be-interviewly
 services:
   db:
     image: postgres:16-alpine
+    container_name: interviewly-db
+    restart: unless-stopped
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-interviewly}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-interviewly}
       POSTGRES_DB: ${POSTGRES_DB:-interviewly}
     ports:
-      - "${POSTGRES_PORT:-5432}:5432"
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
     volumes:
-      - pgdata:/var/lib/postgresql/data
+      - ${INTERVIEWLY_DATA_DIR:-/opt/interviewly/data}/pgdata:/var/lib/postgresql/data
+    mem_limit: 1024m
+    mem_reservation: 256m
+    cpus: "0.40"
+    cpu_shares: 512
+    pids_limit: 200
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "3"
+    networks:
+      - interviewly_net
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER:-interviewly} -d $${POSTGRES_DB:-interviewly}"]
       interval: 5s
@@ -19,11 +33,25 @@ services:
 
   redis:
     image: redis:7-alpine
-    command: ["redis-server", "--appendonly", "yes"]
+    container_name: interviewly-redis
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory", "192mb", "--maxmemory-policy", "allkeys-lru"]
     ports:
-      - "${REDIS_PORT:-6379}:6379"
+      - "127.0.0.1:${REDIS_PORT:-6379}:6379"
     volumes:
-      - redisdata:/data
+      - ${INTERVIEWLY_DATA_DIR:-/opt/interviewly/data}/redisdata:/data
+    mem_limit: 256m
+    mem_reservation: 64m
+    cpus: "0.20"
+    cpu_shares: 512
+    pids_limit: 100
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    networks:
+      - interviewly_net
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
@@ -33,10 +61,14 @@ services:
   api:
     build:
       context: ./reference_app
+    image: interviewly-backend:latest
+    container_name: interviewly-api
+    restart: unless-stopped
     environment:
       DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-interviewly}:${POSTGRES_PASSWORD:-interviewly}@db:5432/${POSTGRES_DB:-interviewly}
       REDIS_URL: redis://redis:6379/0
       JD_EMBED_WORKER: "false"
+      JWT_SECRET: ${JWT_SECRET:-dev-only-secret-change-me-please-set-JWT_SECRET-32-chars-min}
       GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
       GOOGLE_CLIENT_SECRET: ${GOOGLE_CLIENT_SECRET:-}
       SENDGRID_API_KEY: ${SENDGRID_API_KEY:-}
@@ -46,7 +78,7 @@ services:
       CLOUDINARY_API_KEY: ${CLOUDINARY_API_KEY:-}
       CLOUDINARY_API_SECRET: ${CLOUDINARY_API_SECRET:-}
       CLOUDINARY_URL: ${CLOUDINARY_URL:-}
-      SERPER_API_KEY: ${SERPER_API_KEY:-4bbd6abc0f4965b6171fef9a6d69f252ffdb7488}
+      SERPER_API_KEY: ${SERPER_API_KEY:-}
       GROQ_API_KEY: ${GROQ_API_KEY:-}
       GROQ_MODEL: ${GROQ_MODEL:-qwen/qwen3.8-27b}
       GROQ_BASE_URL: ${GROQ_BASE_URL:-https://api.groq.com/openai/v1}
@@ -56,13 +88,25 @@ services:
       JEV_API_KEY: ${JEV_API_KEY:-}
       JEV_API_URL: ${JEV_API_URL:-https://api.typesafe.ai/v1/systemone}
       JEV_MODEL: ${JEV_MODEL:-jev-latest}
-      TTS_SERVICE_URL: ${TTS_SERVICE_URL:-http://127.0.0.1:8090}
+      TTS_SERVICE_URL: ${TTS_SERVICE_URL:-}
       VIENEU_API_KEY: ${VIENEU_API_KEY:-}
     volumes:
       - ./reference_app/app:/srv/app
-      - ./storage:/srv/storage
+      - ${INTERVIEWLY_DATA_DIR:-/opt/interviewly/data}/storage:/srv/storage
     ports:
       - "${API_PORT:-8000}:8000"
+    mem_limit: 1280m
+    mem_reservation: 256m
+    cpus: "0.60"
+    cpu_shares: 512
+    pids_limit: 256
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "3"
+    networks:
+      - interviewly_net
     depends_on:
       db:
         condition: service_healthy
@@ -72,6 +116,9 @@ services:
   jd-worker:
     build:
       context: ./reference_app
+    image: interviewly-backend:latest
+    container_name: interviewly-worker
+    restart: unless-stopped
     command: ["python", "-m", "app.jd_worker"]
     environment:
       DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-interviewly}:${POSTGRES_PASSWORD:-interviewly}@db:5432/${POSTGRES_DB:-interviewly}
@@ -86,12 +133,26 @@ services:
       SERPER_API_KEY: ${SERPER_API_KEY:-}
     volumes:
       - ./reference_app/app:/srv/app
-      - ./storage:/srv/storage
+      - ${INTERVIEWLY_DATA_DIR:-/opt/interviewly/data}/storage:/srv/storage
+    mem_limit: 768m
+    mem_reservation: 128m
+    cpus: "0.40"
+    cpu_shares: 512
+    pids_limit: 128
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "3"
+    networks:
+      - interviewly_net
     depends_on:
       db:
         condition: service_healthy
       redis:
         condition: service_healthy
-volumes:
-  pgdata:
-  redisdata:
+
+networks:
+  interviewly_net:
+    name: interviewly_net
+    external: true
