@@ -146,10 +146,17 @@ services:
         max-file: "3"
     networks:
       - interviewly_net
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"open('/proc/1/cmdline','rb').read()\""]
+      interval: 30s
+      timeout: 5s
+      retries: 3
     depends_on:
       db:
         condition: service_healthy
       redis:
+        condition: service_healthy
+      api:
         condition: service_healthy
 
 networks:

@@ -404,7 +404,18 @@ def build_services(
     settings = settings or Settings.from_env()
     effective_clock = clock or SystemClock()
     engine = create_engine_from_url(settings.database_url)
-    Base.metadata.create_all(engine)
+    if engine.dialect.name == "postgresql":
+        from sqlalchemy import text
+        with engine.connect() as conn:
+            conn.execute(text("SELECT pg_advisory_lock(85042026)"))
+            try:
+                Base.metadata.create_all(conn)
+                conn.commit()
+            finally:
+                conn.execute(text("SELECT pg_advisory_unlock(85042026)"))
+                conn.commit()
+    else:
+        Base.metadata.create_all(engine)
     try:
         _auto_migrate_columns(engine)
     except Exception:
