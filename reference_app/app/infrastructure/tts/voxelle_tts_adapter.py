@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from typing import AsyncIterator
 import httpx
 
@@ -35,18 +36,41 @@ class VoxelleTTSAdapter(TTSPort):
         self,
         base_url: str = "http://127.0.0.1:8090",
         fallback: TTSPort | None = None,
-        timeout_seconds: float = 15.0,
+        timeout_seconds: float = 12.0,
+        connect_timeout_seconds: float = 2.0,
+        circuit_cooldown_seconds: float = 45.0,
     ) -> None:
         self.base_url = (base_url or "http://127.0.0.1:8090").rstrip("/")
         self.fallback = fallback or EdgeTTSAdapter()
-        self.timeout = timeout_seconds
+        self.timeout = httpx.Timeout(
+            connect=connect_timeout_seconds,
+            read=timeout_seconds,
+            write=5.0,
+            pool=connect_timeout_seconds,
+        )
+        self.circuit_cooldown_seconds = circuit_cooldown_seconds
+        self._circuit_open_until: float = 0.0
         self._cache: dict[tuple[str, str], bytes] = {}
+
+    def _is_circuit_open(self) -> bool:
+        return time.monotonic() < self._circuit_open_until
+
+    def _trip_circuit(self, reason: str) -> None:
+        self._circuit_open_until = time.monotonic() + self.circuit_cooldown_seconds
+        logger.warning(
+            "Voxelle TTS circuit opened for %.0fs (%s). Switching to EdgeTTS immediately.",
+            self.circuit_cooldown_seconds,
+            reason,
+        )
 
     async def check_health(self) -> bool:
         try:
-            async with httpx.AsyncClient(timeout=3.0) as client:
+            async with httpx.AsyncClient(timeout=httpx.Timeout(connect=2.0, read=3.0, write=2.0, pool=2.0)) as client:
                 response = await client.get(f"{self.base_url}/health")
-                return response.is_success and response.json().get("ready") is True
+                ok = response.is_success and response.json().get("ready") is True
+                if ok:
+                    self._circuit_open_until = 0.0
+                return ok
         except (httpx.HTTPError, ValueError, AttributeError):
             return False
 
@@ -92,7 +116,16 @@ class VoxelleTTSAdapter(TTSPort):
             yield self._cache[cache_key]
             return
 
-        # Gọi tới Local Voxelle TTS service (thử lại 1 lần nếu worker vừa trả rỗng/lỗi tạm thời)
+        # Circuit breaker: nếu node Tailscale vừa timeout/offline, nhảy thẳng sang EdgeTTS (0ms)
+        if self._is_circuit_open():
+            yield TTSFallbackNotice("backup")
+            async for chunk in self.fallback.synthesize_stream(
+                cleaned, voice=fallback_voice, pitch=pitch,
+            ):
+                yield chunk
+            return
+
+        # Gọi tới Local Voxelle TTS service (không retry nếu ConnectTimeout/ConnectError để tránh treo)
         url = f"{self.base_url}/synthesize"
         payload = {
             "text": cleaned,
@@ -110,7 +143,7 @@ class VoxelleTTSAdapter(TTSPort):
                         if response.status_code != 200:
                             err_body = await response.aread()
                             last_reason = f"status {response.status_code}: {err_body[:200]!r}"
-                            if attempt == 0:
+                            if attempt == 0 and response.status_code >= 500:
                                 await asyncio.sleep(0.15)
                                 continue
                             logger.warning(
@@ -127,6 +160,7 @@ class VoxelleTTSAdapter(TTSPort):
                                 yield raw_chunk
 
                 if chunks_collected:
+                    self._circuit_open_until = 0.0
                     full_audio = b"".join(chunks_collected)
                     if len(self._cache) > 200:
                         self._cache.clear()
@@ -137,6 +171,9 @@ class VoxelleTTSAdapter(TTSPort):
                 if attempt == 0:
                     await asyncio.sleep(0.15)
                     continue
+            except (httpx.ConnectTimeout, httpx.ConnectError) as exc:
+                self._trip_circuit(str(exc))
+                break
             except Exception as exc:
                 last_reason = str(exc)
                 if yielded_any:
@@ -144,11 +181,7 @@ class VoxelleTTSAdapter(TTSPort):
                 if attempt == 0:
                     await asyncio.sleep(0.15)
                     continue
-                logger.warning(
-                    "Không kết nối được Voxelle TTS (%s). Chuyển fallback sang EdgeTTS (%s).",
-                    exc,
-                    fallback_voice,
-                )
+                self._trip_circuit(last_reason)
 
         yield TTSFallbackNotice("backup")
         async for chunk in self.fallback.synthesize_stream(

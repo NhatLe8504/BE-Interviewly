@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import time
 from dataclasses import fields
 from typing import Any
 import uuid
@@ -318,11 +319,31 @@ class JDWorkflowOrchestrator:
             # STAGE 5: QUESTION GENERATION & VARIANTS (Progress 85%)
             # ----------------------------------------------------
             self._persist_job_state(job_id, JDJobStatus.GENERATING, "Đang sinh các biến thể bộ đề phỏng vấn...", 20)
+            last_db_save_ts = 0.0
+            last_db_save_count = 0
+
             async def save_batch(variant_number: int, stage: str, batch_index: int, pools: dict[str, list[ScriptItem]]) -> None:
+                nonlocal last_db_save_ts, last_db_save_count
                 self._ensure_not_cancelled(job_id)
+                count = sum(len(items) for items in pools.values())
+                target = {"warmup": 5, "technical": 15, "closing": 5}[stage]
+                batch_done = len(pools[stage]) >= min(target, (batch_index + 1) * 5)
+                now_ts = time.monotonic()
+                # Throttle sync DB commits during parallel streaming (always flush on batch completion or every 1.2s)
+                if not batch_done and count < 25 and (now_ts - last_db_save_ts) < 1.2 and (count - last_db_save_count) < 5:
+                    progress = 20 + 3 * min(25, count)
+                    self.queue_manager.update_job_progress(
+                        job_id=job_id,
+                        status=JDJobStatus.GENERATING.value,
+                        stage=f"Đã tạo {count}/25 câu hỏi ({stage})",
+                        progress_pct=progress,
+                    )
+                    return
+
+                last_db_save_ts = now_ts
+                last_db_save_count = count
                 variant_id = f"var_{job_id}_{variant_number}"
                 snapshot = {key: [QuestionAggregator.serialize_item(item) for item in items] for key, items in pools.items()}
-                count = sum(len(items) for items in pools.values())
                 with self.session_factory() as session:
                     job_record = session.get(JDGenerationJob, job_id)
                     if job_record is None or job_record.status == JDJobStatus.CANCELLED.value:
@@ -335,8 +356,7 @@ class JDWorkflowOrchestrator:
                         record.stage_pools = snapshot
                     payload = dict(job_record.request_payload or {})
                     batch_ids = set(payload.get("completed_batches", []))
-                    target = {"warmup": 5, "technical": 15, "closing": 5}[stage]
-                    if len(pools[stage]) >= min(target, (batch_index + 1) * 5):
+                    if batch_done:
                         batch_ids.add(f"{stage}:{batch_index}")
                     payload["completed_batches"] = sorted(batch_ids)
                     job_record.request_payload = payload

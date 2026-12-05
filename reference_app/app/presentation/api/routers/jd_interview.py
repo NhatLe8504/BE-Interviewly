@@ -129,6 +129,23 @@ def _init_job(session: Session, user_id: int, source_type: str, checksum: str, r
         updated_at = active.updated_at or active.created_at
         if updated_at and updated_at.replace(tzinfo=updated_at.tzinfo or timezone.utc) >= cutoff:
             raise HTTPException(status_code=409, detail=f"Một bộ đề đang được chuẩn bị. Theo dõi tại /practice/new?job_id={active.job_id}")
+
+    # Auto-clean abandoned needs_review / FAILED jobs for this user older than 30 minutes to prevent orphan buildup
+    stale_cutoff = datetime.now(timezone.utc) - timedelta(minutes=30)
+    stale_jobs = (
+        session.query(JDGenerationJob)
+        .filter(
+            JDGenerationJob.user_id == user_id,
+            JDGenerationJob.status.in_(["needs_review", JDJobStatus.FAILED.value]),
+            JDGenerationJob.updated_at < stale_cutoff,
+        )
+        .all()
+    )
+    for stale in stale_jobs:
+        session.query(JDSessionSnapshotRecord).filter(
+            JDSessionSnapshotRecord.job_id == stale.job_id
+        ).delete(synchronize_session=False)
+        session.delete(stale)
     job_id = f"jd_{uuid.uuid4().hex[:12]}"
     job = JDGenerationJob(
         job_id=job_id,

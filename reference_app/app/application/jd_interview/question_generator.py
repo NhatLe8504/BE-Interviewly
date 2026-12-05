@@ -113,6 +113,12 @@ class ParallelQuestionGenerator:
             if fallback_api_key.startswith("gsk_")
             else fallback_base_url.rstrip("/")
         )
+        self._groq_fallback_sem: asyncio.Semaphore | None = None
+
+    def _get_groq_semaphore(self) -> asyncio.Semaphore:
+        if self._groq_fallback_sem is None:
+            self._groq_fallback_sem = asyncio.Semaphore(1)
+        return self._groq_fallback_sem
 
     def _is_primary_groq(self) -> bool:
         return "groq.com" in self.base_url
@@ -159,7 +165,7 @@ class ParallelQuestionGenerator:
             language=language,
         )
 
-        focus_items = responsibilities + required_skills + domain_knowledge
+        focus_items = list(dict.fromkeys([x for x in (responsibilities + required_skills + domain_knowledge) if x and x.strip()]))
         if stage_key == "warmup":
             focus = (
                 "self-introduction, career background overview, motivation for applying, "
@@ -168,7 +174,20 @@ class ParallelQuestionGenerator:
         elif stage_key == "closing":
             focus = "expectations, reflection and candidate questions"
         else:
-            focus = focus_items[(batch_index + variant_index) % len(focus_items)] if focus_items else role
+            # Partition focus items into disjoint slices and assign distinct technical angles per batch
+            # so parallel DeepSeek batches never generate duplicate questions.
+            angle_by_batch = {
+                0: "Core technical concepts, fundamentals, and system/solution design (prefer subtype: domain_knowledge)",
+                1: "Production troubleshooting, incident handling, edge cases, and trade-off decisions (prefer subtype: scenario)",
+                2: "Real-world behavioral experiences using STAR, testing/quality, optimization, and cross-team execution (prefer subtype: behavioral)",
+            }
+            angle = angle_by_batch.get(batch_index % 3, angle_by_batch[0])
+            if focus_items:
+                slice_items = [item for idx_i, item in enumerate(focus_items) if idx_i % 3 == (batch_index % 3)]
+                chosen_topics = ", ".join((slice_items or focus_items)[:3])
+                focus = f"{angle}. Target JD topics EXCLUSIVELY for this batch: {chosen_topics}"
+            else:
+                focus = f"{angle}. Role: {role}"
         prompt += f"\nBatch {batch_index + 1}, variant {variant_index + 1}. Focus on: {focus}. Produce distinct questions, not rephrasings of generic introductions or closings."
         if previous_questions:
             prompt += "\nAlready accepted questions; do not repeat their intent or paraphrase them:\n" + "\n".join(f"- {question[:140]}" for question in previous_questions[-25:])
@@ -195,53 +214,59 @@ class ParallelQuestionGenerator:
                     "max_tokens": 3500,
                 }
                 started = time.monotonic()
-                async with httpx.AsyncClient(timeout=40.0) as client:
-                    if is_groq:
-                        await reserve(active_model, prompt, payload["max_tokens"])
-                    payload["stream"] = True
-                    payload["stream_options"] = {"include_usage": True}
-                    parser = QuestionStreamParser()
-                    usage = {}
-                    async with client.stream("POST", f"{active_url}/chat/completions", headers=headers, json=payload) as resp:
-                        if resp.status_code == 429 and is_groq:
-                            raise await cooldown(active_model, resp.headers, (await resp.aread()).decode(errors="replace"))
-                        resp.raise_for_status()
-                        async for line in resp.aiter_lines():
-                            if not line.startswith("data: ") or line == "data: [DONE]":
-                                continue
-                            event = json.loads(line[6:])
-                            usage = event.get("usage") or usage
-                            for choice in event.get("choices") or []:
-                                for raw_question in parser.feed(choice.get("delta", {}).get("content") or ""):
-                                    try:
-                                        question = CompetencyQuestionSchema(**raw_question)
-                                        if not question.question_text.strip() or not question.rationale.strip():
-                                            continue
-                                    except Exception:
-                                        logger.warning("Invalid streamed JD question in %s batch %d", stage_key, batch_index)
-                                        continue
-                                    section_type = {"warmup": "introduction", "closing": "closing"}.get(stage_key, "technical")
-                                    item = ScriptItem(
-                                        order_index=len(items) + 1, section_type=section_type,
-                                        competency_name=question.competency_name or role,
-                                        question_text=question.question_text, rationale=question.rationale,
-                                        difficulty=question.difficulty or difficulty,
-                                        expected_signals=question.expected_signals or ["Ứng viên trình bày rõ ràng, có căn cứ thực tế."],
-                                        red_flags=question.red_flags or ["Ứng viên trả lời lan man, sai bản chất nghiệp vụ."],
-                                        sample_good_answer=question.sample_good_answer,
-                                        follow_up_probes=question.follow_up_probes, stage_key=stage_key,
-                                        subtype=question.subtype or subtypes[0],
-                                        jd_evidence_ids=[ev_id for ev_id in question.jd_evidence_ids if ev_id in {ev["id"] for ev in evidence}],
-                                        source="generated",
-                                    )
-                                    items.append(item)
-                                    if on_question:
+                if is_groq:
+                    await self._get_groq_semaphore().acquire()
+                try:
+                    async with httpx.AsyncClient(timeout=40.0) as client:
+                        if is_groq:
+                            await reserve(active_model, prompt, payload["max_tokens"])
+                        payload["stream"] = True
+                        payload["stream_options"] = {"include_usage": True}
+                        parser = QuestionStreamParser()
+                        usage = {}
+                        async with client.stream("POST", f"{active_url}/chat/completions", headers=headers, json=payload) as resp:
+                            if resp.status_code == 429 and is_groq:
+                                raise await cooldown(active_model, resp.headers, (await resp.aread()).decode(errors="replace"))
+                            resp.raise_for_status()
+                            async for line in resp.aiter_lines():
+                                if not line.startswith("data: ") or line == "data: [DONE]":
+                                    continue
+                                event = json.loads(line[6:])
+                                usage = event.get("usage") or usage
+                                for choice in event.get("choices") or []:
+                                    for raw_question in parser.feed(choice.get("delta", {}).get("content") or ""):
                                         try:
-                                            await on_question(item)
-                                        except Exception as exc:
-                                            raise QuestionPersistenceError("Could not persist a streamed JD question") from exc
+                                            question = CompetencyQuestionSchema(**raw_question)
+                                            if not question.question_text.strip() or not question.rationale.strip():
+                                                continue
+                                        except Exception:
+                                            logger.warning("Invalid streamed JD question in %s batch %d", stage_key, batch_index)
+                                            continue
+                                        section_type = {"warmup": "introduction", "closing": "closing"}.get(stage_key, "technical")
+                                        item = ScriptItem(
+                                            order_index=len(items) + 1, section_type=section_type,
+                                            competency_name=question.competency_name or role,
+                                            question_text=question.question_text, rationale=question.rationale,
+                                            difficulty=question.difficulty or difficulty,
+                                            expected_signals=question.expected_signals or ["Ứng viên trình bày rõ ràng, có căn cứ thực tế."],
+                                            red_flags=question.red_flags or ["Ứng viên trả lời lan man, sai bản chất nghiệp vụ."],
+                                            sample_good_answer=question.sample_good_answer,
+                                            follow_up_probes=question.follow_up_probes, stage_key=stage_key,
+                                            subtype=question.subtype or subtypes[0],
+                                            jd_evidence_ids=[ev_id for ev_id in question.jd_evidence_ids if ev_id in {ev["id"] for ev in evidence}],
+                                            source="generated",
+                                        )
+                                        items.append(item)
+                                        if on_question:
+                                            try:
+                                                await on_question(item)
+                                            except Exception as exc:
+                                                raise QuestionPersistenceError("Could not persist a streamed JD question") from exc
+                        if is_groq:
+                            await reconcile(active_model, prompt, payload["max_tokens"], usage)
+                finally:
                     if is_groq:
-                        await reconcile(active_model, prompt, payload["max_tokens"], usage)
+                        self._get_groq_semaphore().release()
                 logger.info("JD batch %s:%d streamed %d questions via %s in %.1fs", stage_key, batch_index,
                             len(items), active_model, time.monotonic() - started)
                 if items or idx + 1 >= len(candidates):
