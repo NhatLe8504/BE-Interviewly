@@ -210,6 +210,9 @@ class Settings:
     openai_api_key: str = ""
     openai_model: str = "qwen/qwen3.8-27b"
     openai_base_url: str = "https://api.groq.com/openai/v1"
+    deepseek_api_key: str = ""
+    deepseek_model: str = "deepseek-flash"
+    deepseek_api_url: str = "https://api.deepseek.com/v1"
     redis_url: str = DEFAULT_REDIS_URL
     cloudinary_cloud_name: str = ""
     cloudinary_api_key: str = ""
@@ -264,6 +267,9 @@ class Settings:
             ),
             openai_model=os.environ.get("GROQ_MODEL", DEFAULT_GROQ_MODEL),
             openai_base_url=os.environ.get("GROQ_BASE_URL", DEFAULT_GROQ_BASE_URL),
+            deepseek_api_key=os.environ.get("DEEPSEEK_API_KEY", ""),
+            deepseek_model=os.environ.get("DEEPSEEK_MODEL", "deepseek-flash"),
+            deepseek_api_url=os.environ.get("DEEPSEEK_API_URL", "https://api.deepseek.com/v1"),
             redis_url=os.environ.get("REDIS_URL", DEFAULT_REDIS_URL),
             cloudinary_cloud_name=os.environ.get("CLOUDINARY_CLOUD_NAME", ""),
             cloudinary_api_key=os.environ.get("CLOUDINARY_API_KEY", ""),

@@ -459,11 +459,15 @@ def build_services(
         repo=SqlAlchemyAnalyticsRepository(),
     )
 
-    # AI Engine
+    # AI Engine (Primary: DeepSeek, Fallback: Groq)
+    has_deepseek = bool(settings.deepseek_api_key)
     llm_adapter = OpenAILLMAdapter(
-        api_key=settings.openai_api_key,
-        model=settings.openai_model,
-        base_url=settings.openai_base_url,
+        api_key=settings.deepseek_api_key if has_deepseek else settings.openai_api_key,
+        model=settings.deepseek_model if has_deepseek else settings.openai_model,
+        base_url=settings.deepseek_api_url if has_deepseek else settings.openai_base_url,
+        fallback_api_key=settings.openai_api_key if has_deepseek else "",
+        fallback_model=settings.openai_model,
+        fallback_base_url=settings.openai_base_url,
     )
     session_repo = SqlAlchemySessionRepository()
     eval_repo = SqlAlchemyEvaluationRepository()

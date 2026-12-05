@@ -62,46 +62,71 @@ class JDAnalyzerService:
         api_key: str = "",
         model: str = "qwen/qwen3.8-27b",
         base_url: str = "https://api.groq.com/openai/v1",
+        fallback_api_key: str = "",
+        fallback_model: str = "qwen/qwen3.8-27b",
+        fallback_base_url: str = "https://api.groq.com/openai/v1",
     ) -> None:
         self.api_key = api_key
         self.model = model or "qwen/qwen3.8-27b"
-        if api_key.startswith("gsk_"):
-            self.base_url = "https://api.groq.com/openai/v1"
-        else:
-            self.base_url = base_url.rstrip("/")
+        self.base_url = "https://api.groq.com/openai/v1" if api_key.startswith("gsk_") else base_url.rstrip("/")
+        self.fallback_api_key = fallback_api_key
+        self.fallback_model = fallback_model or "qwen/qwen3.8-27b"
+        self.fallback_base_url = (
+            "https://api.groq.com/openai/v1"
+            if fallback_api_key.startswith("gsk_")
+            else fallback_base_url.rstrip("/")
+        )
 
     async def _call_llm_json(self, system_prompt: str, user_prompt: str) -> dict[str, Any]:
-        if not self.api_key:
+        candidates = [(self.api_key, self.model, self.base_url)]
+        if self.fallback_api_key and self.fallback_api_key != self.api_key:
+            candidates.append((self.fallback_api_key, self.fallback_model, self.fallback_base_url))
+        candidates = [(k, m, u) for k, m, u in candidates if k]
+        if not candidates:
             return {}
 
-        headers = {
-            "Authorization": f"Bearer {self.api_key}",
-            "Content-Type": "application/json",
-        }
-        payload = {
-            "model": self.model,
-            "messages": [
-                {"role": "system", "content": system_prompt + " Respond with a valid JSON object."},
-                {"role": "user", "content": user_prompt},
-            ],
-            "temperature": 0.1,
-            "max_tokens": 2048,
-        }
-
-        async with httpx.AsyncClient(timeout=35.0) as client:
-            await reserve(self.model, system_prompt + user_prompt, payload["max_tokens"])
-            resp = await client.post(
-                f"{self.base_url}/chat/completions",
-                headers=headers,
-                json=payload,
-            )
-            if resp.status_code == 429:
-                raise await cooldown(self.model, resp.headers, resp.text)
-            resp.raise_for_status()
-            data = resp.json()
-            await reconcile(self.model, system_prompt + user_prompt, payload["max_tokens"], data.get("usage") or {})
-            content = data["choices"][0]["message"]["content"]
-            return _extract_json_from_llm(content)
+        last_exc: Exception | None = None
+        for idx, (api_key, model, base_url) in enumerate(candidates):
+            is_groq = "groq.com" in base_url
+            headers = {
+                "Authorization": f"Bearer {api_key}",
+                "Content-Type": "application/json",
+            }
+            payload = {
+                "model": model,
+                "messages": [
+                    {"role": "system", "content": system_prompt + " Respond with a valid JSON object."},
+                    {"role": "user", "content": user_prompt},
+                ],
+                "temperature": 0.1,
+                "max_tokens": 2048,
+            }
+            try:
+                async with httpx.AsyncClient(timeout=35.0) as client:
+                    if is_groq:
+                        await reserve(model, system_prompt + user_prompt, payload["max_tokens"])
+                    resp = await client.post(
+                        f"{base_url}/chat/completions",
+                        headers=headers,
+                        json=payload,
+                    )
+                    if resp.status_code == 429 and is_groq:
+                        raise await cooldown(model, resp.headers, resp.text)
+                    resp.raise_for_status()
+                    data = resp.json()
+                    if is_groq:
+                        await reconcile(model, system_prompt + user_prompt, payload["max_tokens"], data.get("usage") or {})
+                    content = data["choices"][0]["message"]["content"]
+                    return _extract_json_from_llm(content)
+            except Exception as exc:
+                last_exc = exc
+                if idx + 1 < len(candidates):
+                    logger.warning("JDAnalyzerService provider %s failed (%s); falling back to backup LLM", base_url, exc)
+                    continue
+                raise
+        if last_exc is not None:
+            raise last_exc
+        return {}
 
     @staticmethod
     def _professional_domain(title: str, skills: list[str], proposed: str = "") -> str:

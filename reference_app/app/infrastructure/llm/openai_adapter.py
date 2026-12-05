@@ -46,18 +46,36 @@ class OpenAILLMAdapter(LLMInterviewerPort, RubricEvaluatorPort, LLMVoiceStreamPo
         api_key: str = "",
         model: str = "qwen/qwen3.8-27b",
         base_url: str = "https://api.groq.com/openai/v1",
+        fallback_api_key: str = "",
+        fallback_model: str = "qwen/qwen3.8-27b",
+        fallback_base_url: str = "https://api.groq.com/openai/v1",
     ) -> None:
         self.api_key = api_key
         self.model = model or "qwen/qwen3.8-27b"
         self.base_url = "https://api.groq.com/openai/v1" if api_key.startswith("gsk_") else base_url.rstrip("/")
+        self.fallback_api_key = fallback_api_key
+        self.fallback_model = fallback_model or "qwen/qwen3.8-27b"
+        self.fallback_base_url = (
+            "https://api.groq.com/openai/v1"
+            if fallback_api_key.startswith("gsk_")
+            else fallback_base_url.rstrip("/")
+        )
 
-    def _resolved_model(self) -> str:
+    def _resolved_model(self, api_key: str | None = None, model: str | None = None) -> str:
         """Resolve active model name, mapping legacy or empty names to the unified Groq Qwen model."""
-        if self.api_key.startswith("gsk_") and ("deepseek" in self.model or not self.model):
+        active_key = self.api_key if api_key is None else api_key
+        active_model = self.model if model is None else model
+        if active_key.startswith("gsk_") and ("deepseek" in active_model or not active_model):
             return "qwen/qwen3.8-27b"
-        if "deepseek-v4-flash-0731" in self.model:
-            return self.model.replace(":free", "")
-        return self.model or "qwen/qwen3.8-27b"
+        if "deepseek-v4-flash-0731" in active_model:
+            return active_model.replace(":free", "")
+        return active_model or "qwen/qwen3.8-27b"
+
+    def _provider_candidates(self) -> list[tuple[str, str, str]]:
+        candidates = [(self.api_key, self.model, self.base_url)]
+        if self.fallback_api_key and self.fallback_api_key != self.api_key:
+            candidates.append((self.fallback_api_key, self.fallback_model, self.fallback_base_url))
+        return [(k, m, u) for k, m, u in candidates if k]
 
     def generate_first_question(
         self, role: str, level: str, language: str = "vi",
@@ -128,44 +146,52 @@ class OpenAILLMAdapter(LLMInterviewerPort, RubricEvaluatorPort, LLMVoiceStreamPo
                 await asyncio.sleep(0.04)
             return
 
-        headers = {
-            "Authorization": f"Bearer {self.api_key}",
-            "Content-Type": "application/json",
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-            "HTTP-Referer": "https://interviewly.ai",
-            "X-Title": "Interviewly AI Coach",
-        }
         messages = []
         if system_prompt:
             messages.append({"role": "system", "content": system_prompt})
         messages.append({"role": "user", "content": prompt})
 
-        payload = {
-            "model": self._resolved_model(),
-            "messages": messages,
-            "stream": True,
-            "temperature": 0.7,
-        }
-
-        async with httpx.AsyncClient(timeout=30.0) as client:
-            async with client.stream(
-                "POST",
-                f"{self.base_url}/chat/completions",
-                headers=headers,
-                json=payload,
-            ) as response:
-                async for line in response.aiter_lines():
-                    if line.startswith("data: "):
-                        data_str = line[6:].strip()
-                        if data_str == "[DONE]":
-                            break
-                        try:
-                            chunk = json.loads(data_str)
-                            delta = chunk["choices"][0]["delta"].get("content", "")
-                            if delta:
-                                yield delta
-                        except Exception:
-                            continue
+        for api_key, model, base_url in self._provider_candidates():
+            headers = {
+                "Authorization": f"Bearer {api_key}",
+                "Content-Type": "application/json",
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+                "HTTP-Referer": "https://interviewly.ai",
+                "X-Title": "Interviewly AI Coach",
+            }
+            payload = {
+                "model": self._resolved_model(api_key, model),
+                "messages": messages,
+                "stream": True,
+                "temperature": 0.7,
+            }
+            try:
+                emitted = False
+                async with httpx.AsyncClient(timeout=30.0) as client:
+                    async with client.stream(
+                        "POST",
+                        f"{base_url}/chat/completions",
+                        headers=headers,
+                        json=payload,
+                    ) as response:
+                        response.raise_for_status()
+                        async for line in response.aiter_lines():
+                            if line.startswith("data: "):
+                                data_str = line[6:].strip()
+                                if data_str == "[DONE]":
+                                    break
+                                try:
+                                    chunk = json.loads(data_str)
+                                    delta = chunk["choices"][0]["delta"].get("content", "")
+                                    if delta:
+                                        emitted = True
+                                        yield delta
+                                except Exception:
+                                    continue
+                if emitted:
+                    return
+            except Exception:
+                continue
 
     def evaluate(
         self,
@@ -228,36 +254,45 @@ class OpenAILLMAdapter(LLMInterviewerPort, RubricEvaluatorPort, LLMVoiceStreamPo
         self, messages: list[dict[str, str]], response_format: dict | None = None,
         max_tokens: int = 1200,
     ) -> str:
-        headers = {
-            "Authorization": f"Bearer {self.api_key}",
-            "Content-Type": "application/json",
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-        }
-        payload = {
-            "model": self._resolved_model(),
-            "messages": messages,
-            "temperature": 0.1,
-            "max_tokens": max_tokens,
-        }
-        if response_format:
-            payload["response_format"] = response_format
+        last_exc: Exception | None = None
+        for api_key, model, base_url in self._provider_candidates():
+            headers = {
+                "Authorization": f"Bearer {api_key}",
+                "Content-Type": "application/json",
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+            }
+            payload = {
+                "model": self._resolved_model(api_key, model),
+                "messages": messages,
+                "temperature": 0.1,
+                "max_tokens": max_tokens,
+            }
+            if response_format:
+                payload["response_format"] = response_format
 
-        with httpx.Client(timeout=45.0) as client:
-            resp = client.post(
-                f"{self.base_url}/chat/completions",
-                headers=headers,
-                json=payload,
-            )
-            if resp.status_code == 400 and "response_format" in payload:
-                del payload["response_format"]
-                resp = client.post(
-                    f"{self.base_url}/chat/completions",
-                    headers=headers,
-                    json=payload,
-                )
-            resp.raise_for_status()
-            data = resp.json()
-            return data["choices"][0]["message"]["content"].strip()
+            try:
+                with httpx.Client(timeout=45.0) as client:
+                    resp = client.post(
+                        f"{base_url}/chat/completions",
+                        headers=headers,
+                        json=payload,
+                    )
+                    if resp.status_code == 400 and "response_format" in payload:
+                        del payload["response_format"]
+                        resp = client.post(
+                            f"{base_url}/chat/completions",
+                            headers=headers,
+                            json=payload,
+                        )
+                    resp.raise_for_status()
+                    data = resp.json()
+                    return data["choices"][0]["message"]["content"].strip()
+            except Exception as exc:
+                last_exc = exc
+                continue
+        if last_exc is not None:
+            raise last_exc
+        raise RuntimeError("No LLM API key configured")
 
     async def stream_ai_tokens(
         self, messages: list[dict[str, str]],
@@ -273,36 +308,44 @@ class OpenAILLMAdapter(LLMInterviewerPort, RubricEvaluatorPort, LLMVoiceStreamPo
                 await asyncio.sleep(0.01)
             return
 
-        headers = {
-            "Authorization": f"Bearer {self.api_key}",
-            "Content-Type": "application/json",
-        }
-        payload = {
-            "model": self._resolved_model(),
-            "messages": messages,
-            "stream": True,
-            "temperature": 0.7,
-        }
-
-        async with httpx.AsyncClient(timeout=30.0) as client:
-            async with client.stream(
-                "POST",
-                f"{self.base_url}/chat/completions",
-                headers=headers,
-                json=payload,
-            ) as response:
-                async for line in response.aiter_lines():
-                    if line.startswith("data: "):
-                        data_str = line[6:].strip()
-                        if data_str == "[DONE]":
-                            break
-                        try:
-                            chunk = json.loads(data_str)
-                            delta = chunk["choices"][0]["delta"].get("content", "")
-                            if delta:
-                                yield delta
-                        except Exception:
-                            continue
+        for api_key, model, base_url in self._provider_candidates():
+            headers = {
+                "Authorization": f"Bearer {api_key}",
+                "Content-Type": "application/json",
+            }
+            payload = {
+                "model": self._resolved_model(api_key, model),
+                "messages": messages,
+                "stream": True,
+                "temperature": 0.7,
+            }
+            try:
+                emitted = False
+                async with httpx.AsyncClient(timeout=30.0) as client:
+                    async with client.stream(
+                        "POST",
+                        f"{base_url}/chat/completions",
+                        headers=headers,
+                        json=payload,
+                    ) as response:
+                        response.raise_for_status()
+                        async for line in response.aiter_lines():
+                            if line.startswith("data: "):
+                                data_str = line[6:].strip()
+                                if data_str == "[DONE]":
+                                    break
+                                try:
+                                    chunk = json.loads(data_str)
+                                    delta = chunk["choices"][0]["delta"].get("content", "")
+                                    if delta:
+                                        emitted = True
+                                        yield delta
+                                except Exception:
+                                    continue
+                if emitted:
+                    return
+            except Exception:
+                continue
 
 
 

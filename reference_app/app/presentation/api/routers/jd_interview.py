@@ -61,15 +61,43 @@ def _get_or_create_orchestrator(container: ServiceContainer):
     from ....application.jd_interview.question_generator import ParallelQuestionGenerator
     from ....infrastructure.queue.jd_queue import JDQueueManager
 
-    api_key = container.settings.groq_api_key if hasattr(container.settings, "groq_api_key") else ""
-    if not api_key:
-        import os
-        api_key = os.environ.get("GROQ_API_KEY", "") or os.environ.get("OPENAI_API_KEY", "")
-
     import os
-    model = os.environ.get("GROQ_MODEL", "qwen/qwen3.8-27b")
-    analyzer = JDAnalyzerService(api_key=api_key, model=model)
-    generator = ParallelQuestionGenerator(api_key=api_key, model=model)
+    settings = getattr(container, "settings", None)
+    groq_key = (
+        getattr(settings, "openai_api_key", "")
+        or os.environ.get("GROQ_API_KEY", "")
+        or os.environ.get("OPENAI_API_KEY", "")
+    )
+    groq_model = getattr(settings, "openai_model", "") or os.environ.get("GROQ_MODEL", "qwen/qwen3.8-27b")
+    groq_url = getattr(settings, "openai_base_url", "") or os.environ.get("GROQ_BASE_URL", "https://api.groq.com/openai/v1")
+
+    deepseek_key = getattr(settings, "deepseek_api_key", "") or os.environ.get("DEEPSEEK_API_KEY", "")
+    deepseek_model = getattr(settings, "deepseek_model", "") or os.environ.get("DEEPSEEK_MODEL", "deepseek-flash")
+    deepseek_url = getattr(settings, "deepseek_api_url", "") or os.environ.get("DEEPSEEK_API_URL", "https://api.deepseek.com/v1")
+
+    if deepseek_key:
+        primary_key, primary_model, primary_url = deepseek_key, deepseek_model, deepseek_url
+        fb_key, fb_model, fb_url = groq_key, groq_model, groq_url
+    else:
+        primary_key, primary_model, primary_url = groq_key, groq_model, groq_url
+        fb_key, fb_model, fb_url = "", groq_model, groq_url
+
+    analyzer = JDAnalyzerService(
+        api_key=primary_key,
+        model=primary_model,
+        base_url=primary_url,
+        fallback_api_key=fb_key,
+        fallback_model=fb_model,
+        fallback_base_url=fb_url,
+    )
+    generator = ParallelQuestionGenerator(
+        api_key=primary_key,
+        model=primary_model,
+        base_url=primary_url,
+        fallback_api_key=fb_key,
+        fallback_model=fb_model,
+        fallback_base_url=fb_url,
+    )
     queue_mgr = JDQueueManager(redis_client=container.redis_client)
 
     orchestrator = JDWorkflowOrchestrator(

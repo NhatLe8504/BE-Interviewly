@@ -98,13 +98,20 @@ class ParallelQuestionGenerator:
         api_key: str = "",
         model: str = "qwen/qwen3.8-27b",
         base_url: str = "https://api.groq.com/openai/v1",
+        fallback_api_key: str = "",
+        fallback_model: str = "qwen/qwen3.8-27b",
+        fallback_base_url: str = "https://api.groq.com/openai/v1",
     ) -> None:
         self.api_key = api_key
         self.model = model or "qwen/qwen3.8-27b"
-        if api_key.startswith("gsk_"):
-            self.base_url = "https://api.groq.com/openai/v1"
-        else:
-            self.base_url = base_url.rstrip("/")
+        self.base_url = "https://api.groq.com/openai/v1" if api_key.startswith("gsk_") else base_url.rstrip("/")
+        self.fallback_api_key = fallback_api_key
+        self.fallback_model = fallback_model or "qwen/qwen3.8-27b"
+        self.fallback_base_url = (
+            "https://api.groq.com/openai/v1"
+            if fallback_api_key.startswith("gsk_")
+            else fallback_base_url.rstrip("/")
+        )
 
     async def _generate_stage_pool(
         self,
@@ -162,32 +169,38 @@ class ParallelQuestionGenerator:
         if previous_questions:
             prompt += "\nAlready accepted questions; do not repeat their intent or paraphrase them:\n" + "\n".join(f"- {question[:140]}" for question in previous_questions[-25:])
         items: list[ScriptItem] = []
-        if self.api_key:
+        candidates = [(self.api_key, self.model, self.base_url)]
+        if self.fallback_api_key and self.fallback_api_key != self.api_key:
+            candidates.append((self.fallback_api_key, self.fallback_model, self.fallback_base_url))
+        candidates = [(k, m, u) for k, m, u in candidates if k]
+
+        for idx, (active_key, active_model, active_url) in enumerate(candidates):
+            is_groq = "groq.com" in active_url
             try:
                 headers = {
-                    "Authorization": f"Bearer {self.api_key}",
+                    "Authorization": f"Bearer {active_key}",
                     "Content-Type": "application/json",
                 }
                 payload = {
-                    "model": self.model,
+                    "model": active_model,
                     "messages": [
                         {"role": "system", "content": "You are a professional talent assessment specialist and interviewer who only outputs valid JSON."},
                         {"role": "user", "content": prompt},
                     ],
-                    
                     "temperature": 0.35,
                     "max_tokens": 3500,
                 }
                 started = time.monotonic()
                 async with httpx.AsyncClient(timeout=40.0) as client:
-                    await reserve(self.model, prompt, payload["max_tokens"])
+                    if is_groq:
+                        await reserve(active_model, prompt, payload["max_tokens"])
                     payload["stream"] = True
                     payload["stream_options"] = {"include_usage": True}
                     parser = QuestionStreamParser()
                     usage = {}
-                    async with client.stream("POST", f"{self.base_url}/chat/completions", headers=headers, json=payload) as resp:
-                        if resp.status_code == 429:
-                            raise await cooldown(self.model, resp.headers, (await resp.aread()).decode(errors="replace"))
+                    async with client.stream("POST", f"{active_url}/chat/completions", headers=headers, json=payload) as resp:
+                        if resp.status_code == 429 and is_groq:
+                            raise await cooldown(active_model, resp.headers, (await resp.aread()).decode(errors="replace"))
                         resp.raise_for_status()
                         async for line in resp.aiter_lines():
                             if not line.startswith("data: ") or line == "data: [DONE]":
@@ -223,13 +236,23 @@ class ParallelQuestionGenerator:
                                             await on_question(item)
                                         except Exception as exc:
                                             raise QuestionPersistenceError("Could not persist a streamed JD question") from exc
-                    await reconcile(self.model, prompt, payload["max_tokens"], usage)
-                logger.info("JD batch %s:%d streamed %d questions in %.1fs", stage_key, batch_index,
-                            len(items), time.monotonic() - started)
-            except (GroqRateLimited, QuestionPersistenceError):
+                    if is_groq:
+                        await reconcile(active_model, prompt, payload["max_tokens"], usage)
+                logger.info("JD batch %s:%d streamed %d questions via %s in %.1fs", stage_key, batch_index,
+                            len(items), active_model, time.monotonic() - started)
+                if items or idx + 1 >= len(candidates):
+                    break
+            except QuestionPersistenceError:
+                raise
+            except GroqRateLimited:
+                if idx + 1 < len(candidates):
+                    continue
                 raise
             except Exception as exc:
-                logger.warning("Stage pool generation failed for %s: %s", stage_key, exc)
+                logger.warning("Stage pool generation failed for %s via %s: %s", stage_key, active_url, exc)
+                if idx + 1 < len(candidates) and not items:
+                    logger.warning("Falling back to backup LLM for %s batch %d", stage_key, batch_index)
+                    continue
 
         # Fallback if LLM generated fewer questions than requested
         needed = question_count - len(items)
