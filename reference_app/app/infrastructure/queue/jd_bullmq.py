@@ -25,3 +25,18 @@ async def enqueue_jd_job(job_id: str, delay_seconds: int = 0, retry_number: int 
         await queue.add("generate", {"job_id": job_id}, {"jobId": f"{job_id}-retry-{retry_number}" if retry_number else job_id, "delay": delay_seconds * 1000, "removeOnComplete": True, "attempts": 3, "backoff": {"type": "exponential", "delay": 5000}})
     finally:
         await queue.close()
+
+
+async def remove_jd_job(job_id: str) -> None:
+    queue = Queue(QUEUE_NAME, {"connection": connection_options()})
+    try:
+        candidates = [job_id] + [f"{job_id}-retry-{i}" for i in range(1, 15)]
+        for bull_id in candidates:
+            try:
+                job = await queue.getJob(bull_id)
+                if job is not None:
+                    await job.remove()
+            except Exception:
+                pass
+    finally:
+        await queue.close()

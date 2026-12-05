@@ -1026,3 +1026,53 @@ def start_interview_from_jd_job(
         "estimated_minutes": duration_minutes,
         "all_questions": [item["question"] for item in chosen_stage_items],
     }
+
+
+@router.delete("/jobs/{job_id}", status_code=status.HTTP_200_OK)
+@router.post("/jobs/{job_id}/cancel", status_code=status.HTTP_200_OK)
+async def cancel_jd_job(
+    job_id: str,
+    user_id: int = Depends(get_current_user_id),
+    session: Session = Depends(get_session),
+    container: ServiceContainer = Depends(get_container),
+) -> dict[str, Any]:
+    job_record = session.get(JDGenerationJob, job_id)
+    if not job_record:
+        raise HTTPException(status_code=404, detail="Không tìm thấy tiến trình tạo phỏng vấn")
+
+    if job_record.user_id != user_id:
+        try:
+            user = container.auth_service.get_user(session, user_id)
+            if getattr(user, "role", None) != "admin":
+                raise HTTPException(status_code=403, detail="Forbidden: You do not own this JD interview job")
+        except HTTPException:
+            raise
+        except Exception:
+            raise HTTPException(status_code=403, detail="Forbidden: You do not own this JD interview job")
+
+    if job_record.status == JDJobStatus.COMPLETED.value:
+        raise HTTPException(
+            status_code=400,
+            detail="Bộ đề đã hoàn tất, không thể hủy tiến trình chuẩn bị.",
+        )
+
+    orchestrator = _get_or_create_orchestrator(container)
+    orchestrator.queue_manager.mark_cancelled(job_id)
+
+    try:
+        from ....infrastructure.queue.jd_bullmq import remove_jd_job
+        await remove_jd_job(job_id)
+    except Exception:
+        pass
+
+    session.query(JDSessionSnapshotRecord).filter(
+        JDSessionSnapshotRecord.job_id == job_id
+    ).delete(synchronize_session=False)
+    session.delete(job_record)
+    session.commit()
+
+    return {
+        "status": "cancelled",
+        "job_id": job_id,
+        "message": "Đã hủy và dọn sạch toàn bộ dữ liệu bộ đề đang chuẩn bị.",
+    }

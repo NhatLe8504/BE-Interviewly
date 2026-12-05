@@ -24,9 +24,12 @@ def create_jd_worker(services) -> Worker:
         try:
             await process_jd_job(services, job_id)
         except GroqRateLimited as exc:
+            orchestrator = _get_or_create_orchestrator(services)
+            if orchestrator.queue_manager.is_cancelled(job_id):
+                return
             with services.session_factory() as session:
                 record = session.get(JDGenerationJob, job_id)
-                if record is None:
+                if record is None or record.status == JDJobStatus.CANCELLED.value:
                     return
                 retry_number = int((record.request_payload or {}).get("rate_limit_retries", 0)) + 1
                 progress = record.progress_pct
@@ -39,10 +42,13 @@ def create_jd_worker(services) -> Worker:
                     payload["rate_limit_retries"] = retry_number
                     record.request_payload = payload
                     session.commit()
-            _get_or_create_orchestrator(services)._persist_job_state(
-                job_id, JDJobStatus.PAUSED_QUOTA if exc.daily else JDJobStatus.WAITING_RATE_LIMIT,
-                f"AI đang giới hạn lượt gọi; tự tiếp tục sau {delay}s", progress,
-            )
+            try:
+                orchestrator._persist_job_state(
+                    job_id, JDJobStatus.PAUSED_QUOTA if exc.daily else JDJobStatus.WAITING_RATE_LIMIT,
+                    f"AI đang giới hạn lượt gọi; tự tiếp tục sau {delay}s", progress,
+                )
+            except Exception:
+                pass
 
     return Worker(QUEUE_NAME, process, {"connection": connection_options(), "concurrency": 2, "autorun": False})
 

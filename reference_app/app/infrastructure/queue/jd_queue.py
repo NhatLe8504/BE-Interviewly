@@ -16,10 +16,12 @@ class JDQueueManager:
     QUEUE_KEY = "interviewly:jd_queue"
     DLQ_KEY = "interviewly:jd_dlq"
     TASK_KEY_PREFIX = "interviewly:jd_job:"
+    CANCEL_KEY_PREFIX = "interviewly:jd_cancel:"
 
     def __init__(self, redis_client: Any = None) -> None:
         self.redis = redis_client
         self._memory_store: dict[str, dict[str, Any]] = {}
+        self._cancelled_memory: set[str] = set()
 
     def enqueue(self, job_id: str, payload: dict[str, Any]) -> str:
         job_data = {
@@ -101,6 +103,25 @@ class JDQueueManager:
                 self.redis.delete(f"{self.TASK_KEY_PREFIX}{job_id}")
             except Exception:
                 logger.exception("Could not clear cached JD job %s", job_id)
+
+    def mark_cancelled(self, job_id: str, ttl_seconds: int = 3600) -> None:
+        self._cancelled_memory.add(job_id)
+        self.remove_job(job_id)
+        if self.redis is not None:
+            try:
+                self.redis.setex(f"{self.CANCEL_KEY_PREFIX}{job_id}", ttl_seconds, "1")
+            except Exception:
+                logger.exception("Could not mark JD job %s cancelled in Redis", job_id)
+
+    def is_cancelled(self, job_id: str) -> bool:
+        if job_id in self._cancelled_memory:
+            return True
+        if self.redis is not None:
+            try:
+                return bool(self.redis.exists(f"{self.CANCEL_KEY_PREFIX}{job_id}"))
+            except Exception:
+                return False
+        return False
 
     def push_to_dlq(self, job_id: str, error_details: dict[str, Any]) -> None:
         dlq_entry = {

@@ -25,6 +25,7 @@ from ...infrastructure.persistence.models.jd_interview import (
     InterviewScriptRecord,
     JDGenerationJob,
     JDScriptVariantRecord,
+    JDSessionSnapshotRecord,
     JobAnalysisRecord,
     NormalizedJDRecord,
 )
@@ -35,6 +36,10 @@ from .ingestion_service import FileIngestionService, TextNormalizer, UrlIngestio
 from .question_generator import ParallelQuestionGenerator, QuestionAggregator, QualityGateValidator
 
 logger = logging.getLogger(__name__)
+
+
+class JobCancelledError(RuntimeError):
+    """Raised when a JD generation job is cancelled and rolled back by the user."""
 
 
 class JDWorkflowOrchestrator:
@@ -50,6 +55,36 @@ class JDWorkflowOrchestrator:
         self.question_generator = question_generator
         self.queue_manager = queue_manager or JDQueueManager()
 
+    def _is_job_cancelled(self, job_id: str) -> bool:
+        if self.queue_manager.is_cancelled(job_id):
+            return True
+        try:
+            with self.session_factory() as session:
+                record = session.get(JDGenerationJob, job_id)
+                if record is None or record.status == JDJobStatus.CANCELLED.value:
+                    return True
+        except Exception:
+            pass
+        return False
+
+    def _ensure_not_cancelled(self, job_id: str) -> None:
+        if self._is_job_cancelled(job_id):
+            raise JobCancelledError(f"JD job {job_id} was cancelled")
+
+    def _cleanup_job_data(self, job_id: str) -> None:
+        self.queue_manager.remove_job(job_id)
+        try:
+            with self.session_factory() as session:
+                session.query(JDSessionSnapshotRecord).filter(
+                    JDSessionSnapshotRecord.job_id == job_id
+                ).delete(synchronize_session=False)
+                record = session.get(JDGenerationJob, job_id)
+                if record is not None:
+                    session.delete(record)
+                session.commit()
+        except Exception as exc:
+            logger.warning("Cleanup after cancel failed for job %s: %s", job_id, exc)
+
     def _persist_job_state(
         self,
         job_id: str,
@@ -60,6 +95,7 @@ class JDWorkflowOrchestrator:
         error_message: str | None = None,
         result: dict[str, Any] | None = None,
     ) -> None:
+        self._ensure_not_cancelled(job_id)
         status_val = status.value if hasattr(status, "value") else str(status)
         if status_val not in (JDJobStatus.FAILED.value, JDJobStatus.COMPLETED.value):
             with self.session_factory() as session:
@@ -250,17 +286,20 @@ class JDWorkflowOrchestrator:
             # ----------------------------------------------------
             self._persist_job_state(job_id, JDJobStatus.GENERATING, "Đang sinh các biến thể bộ đề phỏng vấn...", 20)
             async def save_batch(variant_number: int, stage: str, batch_index: int, pools: dict[str, list[ScriptItem]]) -> None:
+                self._ensure_not_cancelled(job_id)
                 variant_id = f"var_{job_id}_{variant_number}"
                 snapshot = {key: [QuestionAggregator.serialize_item(item) for item in items] for key, items in pools.items()}
                 count = sum(len(items) for items in pools.values())
                 with self.session_factory() as session:
+                    job_record = session.get(JDGenerationJob, job_id)
+                    if job_record is None or job_record.status == JDJobStatus.CANCELLED.value:
+                        raise JobCancelledError(f"JD job {job_id} was cancelled")
                     record = session.query(JDScriptVariantRecord).filter_by(variant_id=variant_id).first()
                     if record is None:
                         record = JDScriptVariantRecord(job_id=job_id, variant_id=variant_id, schema_version=2, context_version=1, status="draft", quality_score=0, warnings=[], stage_pools=snapshot)
                         session.add(record)
                     else:
                         record.stage_pools = snapshot
-                    job_record = session.get(JDGenerationJob, job_id)
                     payload = dict(job_record.request_payload or {})
                     batch_ids = set(payload.get("completed_batches", []))
                     target = {"warmup": 5, "technical": 15, "closing": 5}[stage]
@@ -394,10 +433,11 @@ class JDWorkflowOrchestrator:
                 },
             }
 
+            self._ensure_not_cancelled(job_id)
             with self.session_factory() as session:
                 job_rec = session.get(JDGenerationJob, job_id)
                 if job_rec is None:
-                    raise RuntimeError("JD job disappeared before completion")
+                    raise JobCancelledError("JD job disappeared before completion")
                 job_rec.status = final_status
                 job_rec.stage = final_stage
                 job_rec.progress_pct = 100
@@ -417,6 +457,10 @@ class JDWorkflowOrchestrator:
 
             return result_payload
 
+        except JobCancelledError:
+            logger.info("JD generation cancelled & rolled back for job %s", job_id)
+            self._cleanup_job_data(job_id)
+            return {}
         except GroqRateLimited:
             raise
         except Exception as exc:
