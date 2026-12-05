@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from dataclasses import replace
 import difflib
 import json
@@ -112,6 +113,9 @@ class ParallelQuestionGenerator:
             if fallback_api_key.startswith("gsk_")
             else fallback_base_url.rstrip("/")
         )
+
+    def _is_primary_groq(self) -> bool:
+        return "groq.com" in self.base_url
 
     async def _generate_stage_pool(
         self,
@@ -392,6 +396,46 @@ class ParallelQuestionGenerator:
                     "red_flags": ["Làm việc chống đối chỉ cần xong việc"],
                     "probes": ["Làm sao bạn đo lường được hiệu quả của tiêu chí đó?"],
                 },
+                {
+                    "q": f"Nếu phải thiết kế hoặc cải tiến một quy trình liên quan đến '{primary_skill}' từ đầu cho dự án của {role}, bạn sẽ bắt đầu từ bước nào và đánh giá rủi ro ra sao?",
+                    "r": f"Đánh giá tư duy hệ thống và khả năng lập kế hoạch kỹ thuật với {primary_skill}.",
+                    "subtype": "scenario",
+                    "diff": min(5, difficulty + 1),
+                    "ev_ids": [ev_id_1],
+                    "signals": ["Phân tích yêu cầu và ràng buộc trước khi thiết kế", "Xác định điểm nghẽn và phương án dự phòng"],
+                    "red_flags": ["Nhảy thẳng vào triển khai thiếu đánh giá tác động"],
+                    "probes": ["Bạn sẽ đo lường thành công của cải tiến đó bằng chỉ số nào?"],
+                },
+                {
+                    "q": f"Khi phối hợp với các thành viên khác để hoàn thành mục tiêu '{secondary_resp}', bạn xử lý bất đồng quan điểm chuyên môn như thế nào?",
+                    "r": "Đánh giá kỹ năng phản biện xây dựng và làm việc nhóm trong tình huống chuyên môn.",
+                    "subtype": "behavioral",
+                    "diff": difficulty,
+                    "ev_ids": [ev_id_2],
+                    "signals": ["Dùng dữ liệu và tiêu chí khách quan để thống nhất phương án", "Tôn trọng góc nhìn đa chiều"],
+                    "red_flags": ["Bảo thủ hoặc né tránh xung đột làm chậm tiến độ"],
+                    "probes": ["Kết quả cuối cùng của lần phối hợp đó là gì?"],
+                },
+                {
+                    "q": f"Trong quá trình kiểm thử, rà soát hoặc nghiệm thu công việc gắn với '{primary_resp}', lỗi nào bạn thấy dễ bị bỏ sót nhất và cách phòng tránh của bạn là gì?",
+                    "r": "Đánh giá tính cẩn trọng và tư duy kiểm soát chất lượng.",
+                    "subtype": "domain_knowledge",
+                    "diff": difficulty,
+                    "ev_ids": [ev_id_1],
+                    "signals": ["Nêu được checklist kiểm tra cụ thể", "Có kinh nghiệm xử lý edge case"],
+                    "red_flags": ["Chủ quan, phụ thuộc hoàn toàn vào người kiểm tra sau"],
+                    "probes": ["Bạn đã từng gặp sự cố thực tế từ lỗi đó chưa?"],
+                },
+                {
+                    "q": f"Hãy kể lại một tình huống bạn phải tự tìm hiểu nhanh một công cụ hoặc kiến thức mới về '{secondary_skill}' để kịp tiến độ. Bạn đã tiếp cận như thế nào?",
+                    "r": "Đánh giá khả năng tự học và thích nghi với yêu cầu công việc mới.",
+                    "subtype": "behavioral",
+                    "diff": max(1, difficulty - 1),
+                    "ev_ids": [ev_id_2],
+                    "signals": ["Có phương pháp học có cấu trúc và áp dụng ngay vào bài toán thực tế", "Biết tận dụng tài liệu chuẩn và đồng đội"],
+                    "red_flags": ["Học thụ động hoặc mất quá nhiều thời gian thử-sai"],
+                    "probes": ["Điều gì giúp bạn nắm bắt nhanh nhất trong lần đó?"],
+                },
             ],
             "closing": [
                 {
@@ -403,6 +447,46 @@ class ParallelQuestionGenerator:
                     "signals": ["Đặt câu hỏi có chiều sâu về công việc, đội ngũ và định hướng phát triển", "Thể hiện sự gắn bó và trách nhiệm"],
                     "red_flags": ["Không có câu hỏi nào", "Chỉ hỏi về quyền lợi mà không tìm hiểu về công việc"],
                     "probes": ["Điều gì là ưu tiên lớn nhất của bạn khi bắt đầu một môi trường mới?"],
+                },
+                {
+                    "q": f"Nếu được nhận vào vị trí {role}, bạn kỳ vọng đóng góp điều gì giá trị nhất cho đội ngũ trong 30 đến 90 ngày đầu tiên?",
+                    "r": "Đánh giá tinh thần chủ động và định hướng tạo giá trị sớm.",
+                    "subtype": "closing",
+                    "diff": 1,
+                    "ev_ids": [ev_id_1],
+                    "signals": ["Nêu được kế hoạch hòa nhập rõ ràng", "Hiểu mục tiêu ngắn hạn của vai trò"],
+                    "red_flags": ["Trả lời thụ động chờ giao việc hoàn toàn"],
+                    "probes": ["Bạn cần sự hỗ trợ gì từ quản lý trực tiếp trong tháng đầu?"],
+                },
+                {
+                    "q": f"Có điểm mạnh hay kinh nghiệm nào phù hợp với vị trí {role} mà trong buổi trao đổi hôm nay bạn chưa có dịp chia sẻ hết không?",
+                    "r": "Tạo cơ hội để ứng viên bổ sung dấu ấn cá nhân nổi bật nhất.",
+                    "subtype": "closing",
+                    "diff": 1,
+                    "ev_ids": [ev_id_1],
+                    "signals": ["Tóm tắt súc tích giá trị nổi bật còn lại", "Gắn kết trực tiếp với nhu cầu JD"],
+                    "red_flags": ["Lặp lại y nguyên câu giới thiệu ban đầu"],
+                    "probes": ["Kinh nghiệm đó giúp ích cụ thể gì cho công việc sắp tới?"],
+                },
+                {
+                    "q": f"Bạn đánh giá yếu tố nào của đội ngũ hoặc văn hóa làm việc là quan trọng nhất để bạn phát huy tốt nhất năng lực ở vị trí {role}?",
+                    "r": "Kiểm tra mức độ phù hợp văn hóa (culture fit) và kỳ vọng làm việc lâu dài.",
+                    "subtype": "closing",
+                    "diff": 1,
+                    "ev_ids": [ev_id_1],
+                    "signals": ["Chia sẻ chân thành về môi trường giúp làm việc hiệu quả", "Tư duy hợp tác tích cực"],
+                    "red_flags": ["Đòi hỏi thiếu thực tế hoặc mâu thuẫn với tính chất công việc"],
+                    "probes": ["Bạn thích nhận phản hồi công việc theo tần suất như thế nào?"],
+                },
+                {
+                    "q": "Về thời gian có thể bắt đầu công việc và những mong muốn trao đổi thêm về quy trình tiếp theo, bạn có lưu ý nào dành cho ban tuyển dụng không?",
+                    "r": "Xác nhận tính sẵn sàng và sự chủ động của ứng viên ở bước cuối.",
+                    "subtype": "closing",
+                    "diff": 1,
+                    "ev_ids": [ev_id_1],
+                    "signals": ["Thông tin rõ ràng về mức độ sẵn sàng", "Thái độ chuyên nghiệp, lịch sự"],
+                    "red_flags": ["Mơ hồ về khả năng nhận việc"],
+                    "probes": ["Bạn có đang cân nhắc thêm cơ hội nào khác cùng thời điểm không?"],
                 },
             ],
         }
@@ -457,74 +541,73 @@ class ParallelQuestionGenerator:
         completed_batches = completed_batches or set()
         difficulty = max(1, min(5, blueprint.target_difficulty + difficulty_offset))
         domain = analysis.professional_domain or analysis.industry or "Chuyên môn"
+        pool_lock = asyncio.Lock()
 
         async def accept_question(stage: str, batch_index: int, item: ScriptItem) -> None:
-            if len(pools[stage]) >= min(JD_POOL_TARGETS[stage], (batch_index + 1) * JD_BATCH_SIZE):
-                return
-            if stage == "warmup" and not _is_warmup_clean(item):
-                return
-            if any(_is_semantically_duplicate(item.question_text, existing, threshold=0.75)
-                   for existing in accepted_questions):
-                return
-            pools[stage].append(replace(item, order_index=len(pools[stage]) + 1))
-            accepted_questions.append(item.question_text)
-            if on_batch:
-                await on_batch(stage, batch_index, pools)
+            notify_snapshot: dict[str, list[ScriptItem]] | None = None
+            async with pool_lock:
+                if len(pools[stage]) >= JD_POOL_TARGETS[stage]:
+                    return
+                if stage == "warmup" and not _is_warmup_clean(item):
+                    return
+                if any(_is_semantically_duplicate(item.question_text, existing, threshold=0.75)
+                       for existing in accepted_questions):
+                    return
+                pools[stage].append(replace(item, order_index=len(pools[stage]) + 1))
+                accepted_questions.append(item.question_text)
+                if on_batch:
+                    notify_snapshot = {k: list(v) for k, v in pools.items()}
+            if notify_snapshot is not None and on_batch:
+                await on_batch(stage, batch_index, notify_snapshot)
 
-        async def generate_batch(stage: str, batch_index: int, count: int) -> list[ScriptItem]:
-            return await self._generate_stage_pool(
+        async def run_one_batch(stage: str, index: int, count: int) -> None:
+            async with pool_lock:
+                before_count = len(pools[stage])
+                prev_snapshot = list(accepted_questions)
+            remaining = max(0, min(count, JD_POOL_TARGETS[stage] - before_count))
+            if remaining <= 0:
+                return
+            items = await self._generate_stage_pool(
                 stage_key=stage, role=blueprint.target_role, seniority=blueprint.seniority,
-                    industry=domain, question_count=count,
-                    difficulty=1 if stage == "closing" else max(1, difficulty - (stage == "warmup")),
-                    responsibilities=analysis.responsibilities, required_skills=analysis.required_skills,
-                    domain_knowledge=analysis.domain_knowledge, evidence=evidence,
-                    constraints=analysis.constraints + [f"Employer sector (context only): {analysis.industry}"],
-                    language=language, batch_index=batch_index,
-                    variant_index=1 if difficulty_offset else 0,
-                    previous_questions=accepted_questions,
-                    on_rate_limit=on_rate_limit,
-                on_question=lambda item: accept_question(stage, batch_index, item),
+                industry=domain, question_count=remaining,
+                difficulty=1 if stage == "closing" else max(1, difficulty - (stage == "warmup")),
+                responsibilities=analysis.responsibilities, required_skills=analysis.required_skills,
+                domain_knowledge=analysis.domain_knowledge, evidence=evidence,
+                constraints=analysis.constraints + [f"Employer sector (context only): {analysis.industry}"],
+                language=language, batch_index=index,
+                variant_index=1 if difficulty_offset else 0,
+                previous_questions=prev_snapshot,
+                on_rate_limit=on_rate_limit,
+                on_question=lambda item: accept_question(stage, index, item),
             )
+            async with pool_lock:
+                for item in items:
+                    if len(pools[stage]) >= JD_POOL_TARGETS[stage]:
+                        break
+                    if stage == "warmup" and not _is_warmup_clean(item):
+                        continue
+                    if not any(_is_semantically_duplicate(item.question_text, existing, threshold=0.75) for existing in accepted_questions):
+                        pools[stage].append(item)
+                        accepted_questions.append(item.question_text)
+                pools[stage] = [replace(item, order_index=position) for position, item in enumerate(pools[stage][:JD_POOL_TARGETS[stage]], start=1)]
+                notify_snapshot = {k: list(v) for k, v in pools.items()} if on_batch else None
+            if notify_snapshot is not None and on_batch:
+                await on_batch(stage, index, notify_snapshot)
 
         batches = [
             (stage, index, min(JD_BATCH_SIZE, target - index * JD_BATCH_SIZE))
             for stage, target in JD_POOL_TARGETS.items()
             for index in range((target + JD_BATCH_SIZE - 1) // JD_BATCH_SIZE)
+            if f"{stage}:{index}" not in completed_batches
         ]
-        for stage, index, count in batches:
-            batch_id = f"{stage}:{index}"
-            if batch_id in completed_batches:
-                continue
-            before_count = len(pools[stage])
-            remaining = max(0, min(count, (index + 1) * JD_BATCH_SIZE - before_count))
-            items = await generate_batch(stage, index, remaining) if remaining else []
-            for item in items:
-                if stage == "warmup" and not _is_warmup_clean(item):
-                    continue
-                if not any(_is_semantically_duplicate(item.question_text, existing, threshold=0.75) for existing in accepted_questions):
-                    pools[stage].append(item)
-                    accepted_questions.append(item.question_text)
-
-            needed = count - (len(pools[stage]) - before_count)
-            if needed > 0:
-                fallback_items = self._build_curated_neutral_questions(
-                    stage_key=stage,
-                    role=blueprint.target_role,
-                    seniority=blueprint.seniority,
-                    industry=domain,
-                    responsibilities=analysis.responsibilities,
-                    required_skills=analysis.required_skills,
-                    evidence=evidence,
-                    count=needed,
-                    start_index=len(pools[stage]) + 1,
-                    difficulty=difficulty,
-                )
-                for item in fallback_items:
-                    await accept_question(stage, index, item)
-
-            pools[stage] = [replace(item, order_index=position) for position, item in enumerate(pools[stage][:JD_POOL_TARGETS[stage]], start=1)]
-            if on_batch:
-                await on_batch(stage, index, pools)
+        if batches:
+            if not self._is_primary_groq():
+                logger.info("DeepSeek active: generating %d JD batches in parallel", len(batches))
+                await asyncio.gather(*(run_one_batch(stage, index, count) for stage, index, count in batches))
+            else:
+                logger.info("Groq active: generating %d JD batches sequentially", len(batches))
+                for stage, index, count in batches:
+                    await run_one_batch(stage, index, count)
 
         for stage, target in JD_POOL_TARGETS.items():
             needed = target - len(pools.get(stage, []))
@@ -552,7 +635,7 @@ class ParallelQuestionGenerator:
         complete = True
         for stage, target in JD_POOL_TARGETS.items():
             actual = len(pools.get(stage, []))
-            min_required = max(1, target - 1) if stage == "closing" else target
+            min_required = max(1, int(target * 0.8))
             if actual < target:
                 warnings.append(f"{stage}: only {actual}/{target} distinct JD questions were generated.")
             if actual < min_required:

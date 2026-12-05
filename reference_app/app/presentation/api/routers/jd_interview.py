@@ -513,7 +513,7 @@ def get_job_status(
 
         all_warnings = list(dict.fromkeys(all_warnings))
 
-        if script_rec or variant_recs:
+        if script_rec or variant_recs or job_record.analysis:
             company_name = job_record.analysis.company_name if job_record.analysis else ""
             posting, is_custom_jd = _resolve_linked_job(session, job_record)
             origin_job_id = posting.job_id if posting else None
@@ -653,6 +653,9 @@ async def review_and_update_jd_context(
         analysis.required_skills = payload.required_skills
     analysis.analysis_status = "ready"
     analysis.warnings = []
+    payload_dict = dict(job.request_payload or {})
+    payload_dict["context_confirmed"] = True
+    job.request_payload = payload_dict
 
     if job.blueprint:
         job.blueprint.target_role = analysis.job_title

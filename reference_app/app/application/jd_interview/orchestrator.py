@@ -145,12 +145,14 @@ class JDWorkflowOrchestrator:
             existing_jd = record.normalized_jd if record else None
             existing_analysis = record.analysis if record else None
             existing_blueprint = record.blueprint if record else None
+            req_payload = dict(record.request_payload or {}) if record else {}
+            context_confirmed = bool(req_payload.get("context_confirmed"))
             partial = next((item for item in record.variants if item.variant_id == f"var_{job_id}_1"), None) if record else None
             initial_pools = {
                 stage: [ScriptItem(**item) for item in (partial.stage_pools or {}).get(stage, [])]
                 for stage in ("warmup", "technical", "closing")
             } if partial else None
-            completed_batches = set((record.request_payload or {}).get("completed_batches", [])) if record else set()
+            completed_batches = set(req_payload.get("completed_batches", []))
 
         try:
             # ----------------------------------------------------
@@ -240,7 +242,7 @@ class JDWorkflowOrchestrator:
                     session.add(analysis_rec)
                     session.commit()
 
-            if analysis.analysis_status != "ready":
+            if not (existing_analysis and context_confirmed):
                 review_result = {
                     "job_id": job_id,
                     "role": analysis.job_title,
@@ -258,14 +260,14 @@ class JDWorkflowOrchestrator:
                         "responsibilities": analysis.responsibilities,
                         "required_skills": analysis.required_skills,
                         "evidence": serialized_evidence,
-                        "analysis_status": analysis.analysis_status,
+                        "analysis_status": "needs_review",
                         "warnings": list(analysis.warnings or []),
                     },
                 }
                 self._persist_job_state(
                     job_id,
                     "needs_review",
-                    "Cần ứng viên xác nhận vai trò hoặc cấp độ trước khi tạo câu hỏi",
+                    "Vui lòng kiểm tra và xác nhận vai trò phỏng vấn trước khi tạo câu hỏi",
                     15,
                     result=review_result,
                 )
