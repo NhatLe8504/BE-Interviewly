@@ -664,11 +664,24 @@ async def review_and_update_jd_context(
         job.stage = "Vai trò đã xác nhận; bộ đề sẵn sàng"
         job.progress_pct = 100
         job.error_message = None
+        session.commit()
     else:
-        job.status = "needs_review"
-        job.stage = "Đã lưu vai trò; bộ câu hỏi chưa qua kiểm định"
-        job.error_message = "Bộ câu hỏi chưa qua kiểm định, chưa thể bắt đầu phỏng vấn."
-    session.commit()
+        job.status = JDJobStatus.PENDING.value
+        job.stage = "Đã xác nhận vai trò; đang tạo bộ câu hỏi..."
+        job.progress_pct = max(job.progress_pct or 0, 18) if (job.progress_pct or 0) < 95 else 18
+        job.error_message = None
+        session.commit()
+
+        orchestrator = _get_or_create_orchestrator(container)
+        orchestrator.queue_manager.update_job_progress(
+            job_id=job_id,
+            status=JDJobStatus.PENDING.value,
+            stage=job.stage,
+            progress_pct=job.progress_pct,
+        )
+        from ....infrastructure.queue.jd_bullmq import enqueue_jd_job
+        await enqueue_jd_job(job_id)
+
     return get_job_status(job_id, user_id=user_id, session=session, container=container)
 
 

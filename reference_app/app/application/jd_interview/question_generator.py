@@ -552,9 +552,10 @@ class ParallelQuestionGenerator:
         complete = True
         for stage, target in JD_POOL_TARGETS.items():
             actual = len(pools.get(stage, []))
+            min_required = max(1, target - 1) if stage == "closing" else target
             if actual < target:
                 warnings.append(f"{stage}: only {actual}/{target} distinct JD questions were generated.")
-            if actual < target:
+            if actual < min_required:
                 complete = False
         return complete
 

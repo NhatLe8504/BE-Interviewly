@@ -240,6 +240,37 @@ class JDWorkflowOrchestrator:
                     session.add(analysis_rec)
                     session.commit()
 
+            if analysis.analysis_status != "ready":
+                review_result = {
+                    "job_id": job_id,
+                    "role": analysis.job_title,
+                    "seniority": analysis.seniority,
+                    "industry": analysis.industry,
+                    "professional_domain": analysis.professional_domain,
+                    "company_name": analysis.company_name or "",
+                    "warnings": list(analysis.warnings or []),
+                    "context": {
+                        "role_title": analysis.job_title,
+                        "seniority": analysis.seniority,
+                        "industry": analysis.industry,
+                        "professional_domain": analysis.professional_domain,
+                        "domain_confidence": analysis.domain_confidence,
+                        "responsibilities": analysis.responsibilities,
+                        "required_skills": analysis.required_skills,
+                        "evidence": serialized_evidence,
+                        "analysis_status": analysis.analysis_status,
+                        "warnings": list(analysis.warnings or []),
+                    },
+                }
+                self._persist_job_state(
+                    job_id,
+                    "needs_review",
+                    "Cần ứng viên xác nhận vai trò hoặc cấp độ trước khi tạo câu hỏi",
+                    15,
+                    result=review_result,
+                )
+                return review_result
+
             # ----------------------------------------------------
             # STAGE 4: BLUEPRINT PLANNING (Progress 65%)
             # ----------------------------------------------------
