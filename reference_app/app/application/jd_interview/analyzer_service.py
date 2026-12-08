@@ -88,19 +88,23 @@ class JDAnalyzerService:
         last_exc: Exception | None = None
         for idx, (api_key, model, base_url) in enumerate(candidates):
             is_groq = "groq.com" in base_url
+            is_deepseek = "deepseek.com" in base_url
             headers = {
                 "Authorization": f"Bearer {api_key}",
                 "Content-Type": "application/json",
             }
-            payload = {
+            payload: dict[str, Any] = {
                 "model": model,
                 "messages": [
                     {"role": "system", "content": system_prompt + " Respond with a valid JSON object."},
                     {"role": "user", "content": user_prompt},
                 ],
                 "temperature": 0.1,
-                "max_tokens": 2048,
+                "max_tokens": 4096 if is_deepseek else 2048,
             }
+            if is_deepseek:
+                payload["thinking"] = {"type": "disabled"}
+                payload["response_format"] = {"type": "json_object"}
             try:
                 async with httpx.AsyncClient(timeout=35.0) as client:
                     if is_groq:

@@ -199,12 +199,13 @@ class ParallelQuestionGenerator:
 
         for idx, (active_key, active_model, active_url) in enumerate(candidates):
             is_groq = "groq.com" in active_url
+            is_deepseek = "deepseek.com" in active_url
             try:
                 headers = {
                     "Authorization": f"Bearer {active_key}",
                     "Content-Type": "application/json",
                 }
-                payload = {
+                payload: dict[str, Any] = {
                     "model": active_model,
                     "messages": [
                         {"role": "system", "content": "You are a professional talent assessment specialist and interviewer who only outputs valid JSON."},
@@ -213,6 +214,8 @@ class ParallelQuestionGenerator:
                     "temperature": 0.35,
                     "max_tokens": 3500,
                 }
+                if is_deepseek:
+                    payload["thinking"] = {"type": "disabled"}
                 started = time.monotonic()
                 if is_groq:
                     await self._get_groq_semaphore().acquire()
