@@ -120,7 +120,7 @@ class JDWorkflowOrchestrator:
                 record = session.get(JDGenerationJob, job_id)
                 if record:
                     record.status = status_val
-                    record.stage = stage
+                    record.stage = stage[:255]
                     record.progress_pct = progress_pct
                     record.error_code = error_code
                     record.error_message = error_message

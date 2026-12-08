@@ -41,7 +41,7 @@ class JDGenerationJob(Base):
     source_type: Mapped[str] = mapped_column(String(32), nullable=False)
     checksum: Mapped[str] = mapped_column(String(64), nullable=False)
     status: Mapped[str] = mapped_column(String(32), nullable=False, default="PENDING")
-    stage: Mapped[str] = mapped_column(String(64), nullable=False, default="INITIALIZED")
+    stage: Mapped[str] = mapped_column(String(255), nullable=False, default="INITIALIZED")
     progress_pct: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     error_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)

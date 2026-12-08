@@ -134,6 +134,9 @@ def _auto_migrate_columns(engine: Any) -> None:
             conn.exec_driver_sql(
                 "ALTER TABLE interview_sessions ADD COLUMN IF NOT EXISTS barge_in_enabled BOOLEAN DEFAULT FALSE NOT NULL;"
             )
+            conn.exec_driver_sql(
+                "ALTER TABLE jd_generation_jobs ALTER COLUMN stage TYPE VARCHAR(255);"
+            )
         elif dialect == "sqlite":
             for col_name, col_def in [
                 ("moderation_status", "VARCHAR DEFAULT 'approved'"),
