@@ -12,6 +12,7 @@ from sqlalchemy.orm import Session
 from ...domain.errors import DomainValidationError, ForbiddenError, NotFoundError
 from ...infrastructure.persistence.models.cv import CvDocumentRecord, CvGenerationJob
 from ...infrastructure.persistence.models.job_aggregator import JobPostingRecord
+from ...infrastructure.persistence.models.system import SystemSetting
 from ...infrastructure.persistence.models.user import CandidateProfile, User
 from ...infrastructure.persistence.models.user_skills import (
     UserCareerProfileRecord,
@@ -31,6 +32,60 @@ from ...presentation.api.schemas.cv import (
 )
 
 logger = logging.getLogger(__name__)
+
+DEFAULT_ATS_RULES: dict[str, Any] = {
+    "keyword_weight": 65.0,
+    "metrics_weight": 30.0,
+    "base_score": 5.0,
+    "min_passing_score": 70.0,
+    "pro_cv_limit": 5,
+    "free_cv_limit": 0,
+}
+
+
+def get_ats_rules(session: Session) -> dict[str, Any]:
+    rules = dict(DEFAULT_ATS_RULES)
+    try:
+        setting = session.query(SystemSetting).filter_by(key="ats_rules").first()
+        if setting and isinstance(setting.value, dict):
+            for key, default_val in DEFAULT_ATS_RULES.items():
+                val = setting.value.get(key)
+                if isinstance(val, (int, float)):
+                    rules[key] = float(val) if isinstance(default_val, float) else int(val)
+    except Exception:
+        pass
+    return rules
+
+
+def is_user_pro(session: Session, user: User | None) -> bool:
+    if not user:
+        return False
+    role_val = getattr(user.role, "value", str(user.role)) if user.role else ""
+    if role_val.lower() in ("admin", "pro"):
+        return True
+    from ..voice.entitlement import check_user_voice_entitlement
+
+    return bool(check_user_voice_entitlement(session, user.user_id))
+
+
+def get_user_cv_limit(session: Session, user: User) -> int:
+    rules = get_ats_rules(session)
+    return int(rules["pro_cv_limit"]) if is_user_pro(session, user) else int(rules["free_cv_limit"])
+
+
+def enforce_cv_slot_limit(session: Session, user: User) -> None:
+    limit = get_user_cv_limit(session, user)
+    if limit <= 0:
+        raise ForbiddenError(
+            "Tài khoản Free không hỗ trợ lưu CV trên hệ thống. Vui lòng nâng cấp gói Pro để lưu trữ CV."
+        )
+    existing_count = session.scalar(
+        select(func.count(CvDocumentRecord.id)).where(CvDocumentRecord.user_id == user.user_id)
+    ) or 0
+    if existing_count >= limit:
+        raise DomainValidationError(
+            f"Bạn đã đạt giới hạn lưu tối đa {limit} bản CV. Vui lòng xóa bớt bản cũ để tạo mới."
+        )
 
 
 def _extract_json_block(text: str) -> dict[str, Any]:
@@ -140,11 +195,7 @@ class CvService:
         user = session.get(User, user_id)
         if not user:
             raise NotFoundError("User not found")
-        existing_count = session.scalar(
-            select(func.count(CvDocumentRecord.id)).where(CvDocumentRecord.user_id == user_id)
-        ) or 0
-        if existing_count >= 5:
-            raise DomainValidationError("Bạn đã đạt giới hạn lưu tối đa 5 bản CV. Vui lòng xóa bớt bản cũ để tạo mới.")
+        enforce_cv_slot_limit(session, user)
 
         target_job = session.get(JobPostingRecord, data.target_job_id) if data.target_job_id else None
         if data.target_job_id and target_job is None:
@@ -492,12 +543,22 @@ class CvService:
         for exp in record.work_experiences:
             for hl in exp.get("highlights", []):
                 total_bullets += 1
-                if re.search(r"\d+[%|\$|k|ms|s|x|người|triệu|kỹ sư]", hl, re.IGNORECASE):
+                if re.search(
+                    r"\d+(?:[.,]\d+)?\s*(?:%|\$|k\b|m\b|ms\b|s\b|x\b|người|triệu|tỷ|kỹ sư)",
+                    hl,
+                    re.IGNORECASE,
+                ):
                     has_metrics_count += 1
 
         metrics_ratio = (has_metrics_count / total_bullets) if total_bullets > 0 else 0.7
 
-        raw_score = (kw_ratio * 65.0) + (metrics_ratio * 30.0) + 5.0
+        ats_rules = get_ats_rules(session)
+        keyword_weight = float(ats_rules["keyword_weight"])
+        metrics_weight = float(ats_rules["metrics_weight"])
+        base_score = float(ats_rules["base_score"])
+        min_passing_score = float(ats_rules["min_passing_score"])
+
+        raw_score = (kw_ratio * keyword_weight) + (metrics_ratio * metrics_weight) + base_score
         ats_score = round(min(98.0, max(45.0, raw_score)), 1)
 
         strengths = [
@@ -520,9 +581,9 @@ class CvService:
                 "Nên liệt kê ít nhất 8-12 kỹ năng liên quan trực tiếp đến vị trí tuyển dụng."
             )
 
-        if ats_score >= 85:
+        if ats_score >= max(85.0, min_passing_score + 15.0):
             verdict = "Hồ sơ xuất sắc! Tỷ lệ vượt qua vòng lọc ATS tự động rất cao (Top 5% ứng viên)."
-        elif ats_score >= 70:
+        elif ats_score >= min_passing_score:
             verdict = "Hồ sơ tốt. Bổ sung thêm các từ khóa còn thiếu để đạt tỷ lệ phỏng vấn tối ưu."
         else:
             verdict = "Hồ sơ cần hoàn thiện thêm các kỹ năng trọng yếu và số liệu thành tích để cạnh tranh."

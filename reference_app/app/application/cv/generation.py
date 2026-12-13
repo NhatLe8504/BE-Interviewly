@@ -9,7 +9,7 @@ from sqlalchemy import func, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from ...domain.errors import ConflictError, DomainValidationError, NotFoundError
+from ...domain.errors import ConflictError, DomainValidationError, ForbiddenError, NotFoundError
 from ...infrastructure.persistence.models.cv import CvDocumentRecord, CvGenerationJob
 from ...infrastructure.persistence.models.job_aggregator import JobPostingRecord
 from ...infrastructure.persistence.models.user import User
@@ -23,7 +23,7 @@ from ...presentation.api.schemas.cv import (
     CvProject,
     CvWorkExperience,
 )
-from .service import _extract_json_block
+from .service import _extract_json_block, enforce_cv_slot_limit, get_user_cv_limit
 
 logger = logging.getLogger(__name__)
 
@@ -53,6 +53,13 @@ def job_out(job: CvGenerationJob) -> CvGenerationJobOut:
 
 
 def start_job(session: Session, user_id: int, target_job_id: str) -> CvGenerationJob:
+    user = session.get(User, user_id)
+    if user is None:
+        raise NotFoundError("Không tìm thấy tài khoản ứng viên")
+    if get_user_cv_limit(session, user) <= 0:
+        raise ForbiddenError(
+            "Tài khoản Free không hỗ trợ lưu CV trên hệ thống. Vui lòng nâng cấp gói Pro để lưu trữ CV."
+        )
     posting = session.get(JobPostingRecord, target_job_id)
     if posting is None:
         raise NotFoundError("Không tìm thấy tin tuyển dụng")
@@ -70,11 +77,7 @@ def start_job(session: Session, user_id: int, target_job_id: str) -> CvGeneratio
     if existing is not None:
         return existing
 
-    count = session.scalar(
-        select(func.count(CvDocumentRecord.id)).where(CvDocumentRecord.user_id == user_id)
-    ) or 0
-    if count >= 5:
-        raise DomainValidationError("Bạn đã lưu tối đa 5 CV. Hãy xóa một CV cũ trước khi tạo mới.")
+    enforce_cv_slot_limit(session, user)
 
     job = CvGenerationJob(
         job_id=f"cv_{uuid4().hex}",
@@ -299,11 +302,17 @@ def process_job(container: object, job_id: str) -> None:
                 job.status = "QUESTIONS_READY"
                 job.notification_pending = True
             else:
+                user_record = session.get(User, job.user_id)
+                if user_record is None:
+                    raise ValueError("Không tìm thấy tài khoản ứng viên.")
+                cv_limit = get_user_cv_limit(session, user_record)
+                if cv_limit <= 0:
+                    raise ValueError("Tài khoản Free không hỗ trợ lưu CV trên hệ thống. Vui lòng nâng cấp gói Pro để lưu trữ CV.")
                 count = session.scalar(select(func.count(CvDocumentRecord.id)).where(
                     CvDocumentRecord.user_id == job.user_id
                 )) or 0
-                if count >= 5:
-                    raise ValueError("Bạn đã lưu tối đa 5 CV. Hãy xóa một CV cũ rồi thử lại.")
+                if count >= cv_limit:
+                    raise ValueError(f"Bạn đã lưu tối đa {cv_limit} CV. Hãy xóa một CV cũ rồi thử lại.")
                 record = CvDocumentRecord(
                     user_id=job.user_id,
                     target_job_id=job.target_job_id,
