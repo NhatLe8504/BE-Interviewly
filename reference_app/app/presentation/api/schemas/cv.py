@@ -70,6 +70,14 @@ class CvCreateIn(BaseModel):
     target_job_id: str | None = None
     target_jd_text: str | None = None
     load_from_user_skills: bool = False
+    personal_info: dict[str, Any] | None = None
+    summary: str | None = None
+    work_experiences: list[dict[str, Any]] | None = None
+    projects: list[dict[str, Any]] | None = None
+    skills: list[str] | None = None
+    educations: list[dict[str, Any]] | None = None
+    certifications: list[dict[str, Any]] | None = None
+    section_order: list[str] | None = None
 
 
 CvTemplateChoice = Literal[

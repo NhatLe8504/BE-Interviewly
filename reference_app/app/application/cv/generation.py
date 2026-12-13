@@ -12,7 +12,7 @@ from sqlalchemy.orm import Session
 from ...domain.errors import ConflictError, DomainValidationError, ForbiddenError, NotFoundError
 from ...infrastructure.persistence.models.cv import CvDocumentRecord, CvGenerationJob
 from ...infrastructure.persistence.models.job_aggregator import JobPostingRecord
-from ...infrastructure.persistence.models.user import User
+from ...infrastructure.persistence.models.user import CandidateProfile, User
 from ...presentation.api.schemas.cv import (
     CvCertification,
     CvEducation,
@@ -23,7 +23,7 @@ from ...presentation.api.schemas.cv import (
     CvProject,
     CvWorkExperience,
 )
-from .service import _extract_json_block, enforce_cv_slot_limit, get_user_cv_limit
+from .service import _extract_allowed_numbers, _extract_json_block, enforce_cv_slot_limit, get_user_cv_limit
 
 logger = logging.getLogger(__name__)
 
@@ -255,7 +255,11 @@ def _generate_document(cv_service: object, job: CvGenerationJob, user: User) -> 
         raise ValueError("AI trả về CV sai định dạng. Vui lòng thử lại.") from exc
     if not any((parsed["summary"].strip(), *sections.values())):
         raise ValueError("Chưa đủ thông tin ứng viên để tạo CV. Hãy bổ sung câu trả lời.")
-    evidence_numbers = set(re.findall(r"\d+(?:[.,]\d+)?", " ".join(job.answers.values())))
+    evidence_numbers = _extract_allowed_numbers(
+        " ".join(job.answers.values()),
+        job.job_title or "",
+        " ".join(sections["skills"]),
+    )
     claims = [parsed["summary"]]
     for item in sections["work_experiences"] + sections["projects"]:
         claims.extend([item["description"], *item["highlights"]])
@@ -313,6 +317,9 @@ def process_job(container: object, job_id: str) -> None:
                 )) or 0
                 if count >= cv_limit:
                     raise ValueError(f"Bạn đã lưu tối đa {cv_limit} CV. Hãy xóa một CV cũ rồi thử lại.")
+                profile = session.get(CandidateProfile, job.user_id)
+                if profile and profile.avatar_url and isinstance(result.get("personal_info"), dict) and not result["personal_info"].get("avatar_url"):
+                    result["personal_info"]["avatar_url"] = profile.avatar_url
                 record = CvDocumentRecord(
                     user_id=job.user_id,
                     target_job_id=job.target_job_id,

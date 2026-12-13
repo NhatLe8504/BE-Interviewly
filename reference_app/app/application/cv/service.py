@@ -111,6 +111,19 @@ def _extract_json_block(text: str) -> dict[str, Any]:
     return {}
 
 
+def _extract_allowed_numbers(*texts: str) -> set[str]:
+    joined = " ".join(t for t in texts if t)
+    nums = set(re.findall(r"\d+(?:[.,]\d+)?", joined))
+    years = sorted({int(y) for y in re.findall(r"\b(19\d{2}|20\d{2})\b", joined)})
+    if len(years) >= 2:
+        for i in range(len(years)):
+            for j in range(i + 1, len(years)):
+                diff = years[j] - years[i]
+                if 1 <= diff <= 40:
+                    nums.add(str(diff))
+    return nums
+
+
 class CvService:
     def __init__(self, llm: Any = None, clock: Any = None) -> None:
         self.llm = llm
@@ -201,7 +214,24 @@ class CvService:
         if data.target_job_id and target_job is None:
             raise NotFoundError("Không tìm thấy tin tuyển dụng")
         profile = session.get(CandidateProfile, user_id)
-        skills = self.get_user_skills_summary(session, user_id).skills if data.load_from_user_skills else []
+        if data.skills is not None:
+            skills = data.skills
+        elif data.load_from_user_skills:
+            skills = self.get_user_skills_summary(session, user_id).skills
+        else:
+            skills = []
+        default_personal_info = {
+            "full_name": user.full_name or "",
+            "email": user.email or "",
+            "phone": user.phone or "",
+            "title": "",
+            "location": "",
+            "linkedin": "",
+            "github": "",
+            "portfolio": "",
+            "avatar_url": profile.avatar_url if profile and profile.avatar_url else "",
+        }
+        personal_info = {**default_personal_info, **(data.personal_info or {})}
         record = CvDocumentRecord(
             user_id=user_id,
             target_job_id=data.target_job_id,
@@ -209,24 +239,15 @@ class CvService:
             title=data.title or (f"CV - {target_job.title}" if target_job else "My Professional CV"),
             color_theme=data.color_theme,
             font_family=data.font_family,
-            personal_info={
-                "full_name": user.full_name or "",
-                "email": user.email or "",
-                "phone": user.phone or "",
-                "title": "",
-                "location": "",
-                "linkedin": "",
-                "github": "",
-                "portfolio": "",
-                "avatar_url": profile.avatar_url if profile and profile.avatar_url else "",
-            },
-            summary="",
-            work_experiences=[],
-            projects=[],
+            personal_info=personal_info,
+            summary=data.summary if data.summary is not None else "",
+            work_experiences=data.work_experiences if data.work_experiences is not None else [],
+            projects=data.projects if data.projects is not None else [],
             skills=skills,
-            educations=[],
-            certifications=[],
-            section_order=["summary", "experience", "projects", "skills", "education", "certifications"],
+            educations=data.educations if data.educations is not None else [],
+            certifications=data.certifications if data.certifications is not None else [],
+            section_order=data.section_order
+            or ["summary", "experience", "projects", "skills", "education", "certifications"],
         )
         session.add(record)
         session.commit()
@@ -464,7 +485,12 @@ class CvService:
             "phone": user.phone or current_info.get("phone", ""),
             "title": current_info.get("title") or data.role_title or (job.title if job else ""),
         }
-        original_numbers = set(re.findall(r"\d+(?:[.,]\d+)?", json.dumps(current, ensure_ascii=False)))
+        original_numbers = _extract_allowed_numbers(
+            json.dumps(current, ensure_ascii=False),
+            " ".join(skills),
+            data.role_title or "",
+            job.title if job else "",
+        )
         claims = [parsed["summary"]]
         for item in parsed["work_experiences"] + parsed["projects"]:
             if isinstance(item, dict):
@@ -631,7 +657,7 @@ class CvService:
             section_order=record.section_order
             or ["summary", "experience", "projects", "skills", "education", "certifications"],
             ats_score=float(record.ats_score) if record.ats_score is not None else None,
-            ats_feedback=record.ats_feedback or {},
+            ats_feedback=record.ats_feedback if record.ats_feedback else None,
             created_at=record.created_at,
             updated_at=record.updated_at,
         )
