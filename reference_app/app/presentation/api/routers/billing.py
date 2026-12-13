@@ -191,7 +191,8 @@ async def verify_payment(
     session: Any = Depends(get_session),
     container: ServiceContainer = Depends(get_container),
 ) -> VerifyPaymentOut:
-    res = container.payment_service.verify_payment(
+    res = await asyncio.to_thread(
+        container.payment_service.verify_payment,
         session,
         VerifyPaymentCommand(
             user_id=current_user.user_id,
@@ -231,6 +232,12 @@ async def xgate_webhook(
     except Exception:
         body = {}
     result = container.payment_service.process_xgate_webhook(session, body)
+    logger.info(
+        "[xGateWebhook] processed success=%s txn_ref=%s msg=%s",
+        result.get("success"),
+        result.get("transaction_ref"),
+        result.get("message"),
+    )
     if result.get("success") and result.get("transaction_ref"):
         txn_ref = result["transaction_ref"]
         await payment_ws_manager.broadcast_success(

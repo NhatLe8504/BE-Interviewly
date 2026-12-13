@@ -1,9 +1,13 @@
 from __future__ import annotations
 
 from decimal import Decimal
+import logging
+import re
 from typing import Any
 import urllib.parse
 import httpx
+
+logger = logging.getLogger(__name__)
 
 
 class XGateAdapter:
@@ -75,7 +79,11 @@ class XGateAdapter:
                 payload = resp.json()
                 if payload.get("success") and "data" in payload:
                     return payload["data"].get("transactions", [])
-        except Exception:
+                logger.warning("[xGate] Unexpected 200 payload: %s", str(payload)[:300])
+            else:
+                logger.warning("[xGate] Non-200 HTTP %s: %s", resp.status_code, resp.text[:300])
+        except Exception as exc:
+            logger.warning("[xGate] fetch_transactions failed: %s", exc)
             return []
         return []
 
@@ -85,21 +93,31 @@ class XGateAdapter:
         transaction_ref: str,
         expected_amount: Decimal,
     ) -> tuple[bool, str | None, Decimal | None]:
-        transactions = self.fetch_transactions(content=transaction_ref, limit=50)
         target_ref = transaction_ref.strip().lower()
+        target_compact = re.sub(r"[^a-z0-9]", "", target_ref)
 
-        for tx in transactions:
-            tx_type = str(tx.get("type", "")).lower()
-            if tx_type != "in":
-                continue
-            content = str(tx.get("content", "")).lower()
-            if target_ref in content:
-                try:
-                    amount = Decimal(str(tx.get("amount", "0")))
-                except Exception:
-                    amount = Decimal("0")
-                if amount >= expected_amount:
-                    tx_id = str(tx.get("id", ""))
-                    return True, tx_id, amount
+        def _match(transactions: list[dict[str, Any]]) -> tuple[bool, str | None, Decimal | None]:
+            for tx in transactions:
+                tx_type = str(tx.get("type", "")).lower()
+                if tx_type and tx_type != "in":
+                    continue
+                raw_content = str(tx.get("content") or tx.get("description") or "").lower()
+                compact_content = re.sub(r"[^a-z0-9]", "", raw_content)
+                if target_ref in raw_content or (target_compact and target_compact in compact_content):
+                    try:
+                        amount = Decimal(str(tx.get("amount", "0")))
+                    except Exception:
+                        amount = Decimal("0")
+                    if amount >= expected_amount:
+                        tx_id = str(tx.get("id", ""))
+                        return True, tx_id, amount
+            return False, None, None
 
-        return False, None, None
+        # Try filtered query first, then fallback to recent unfiltered list in case xGate content filter misses
+        filtered = self.fetch_transactions(content=transaction_ref, limit=50)
+        matched = _match(filtered)
+        if matched[0]:
+            return matched
+
+        recent = self.fetch_transactions(content=None, limit=50)
+        return _match(recent)

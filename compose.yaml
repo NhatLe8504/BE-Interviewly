@@ -93,6 +93,11 @@ services:
       JEV_MODEL: ${JEV_MODEL:-jev-latest}
       TTS_SERVICE_URL: ${TTS_SERVICE_URL:-}
       VIENEU_API_KEY: ${VIENEU_API_KEY:-}
+      XGATE_API_KEY: ${XGATE_API_KEY:-}
+      XGATE_API_URL: ${XGATE_API_URL:-https://api.xgate.vn/api/v1/transactions}
+      XGATE_RECEIVER_BANK: ${XGATE_RECEIVER_BANK:-mb}
+      XGATE_RECEIVER_ACCOUNT: ${XGATE_RECEIVER_ACCOUNT:-9394441571}
+      XGATE_RECEIVER_NAME: ${XGATE_RECEIVER_NAME:-LE VAN NHAT}
     volumes:
       - ./reference_app/app:/srv/app
       - ${INTERVIEWLY_DATA_DIR:-/opt/interviewly/data}/storage:/srv/storage

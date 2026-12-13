@@ -341,21 +341,34 @@ class PaymentService:
     def process_xgate_webhook(
         self, session: Any, payload: dict[str, Any],
     ) -> dict[str, Any]:
-        """Support for future production webhooks."""
-        content = str(payload.get("content", "")).strip()
-        raw_amount = payload.get("amount", "0")
+        """Support both flat and nested xGate/bank webhook payloads."""
+        nested = payload.get("data") if isinstance(payload.get("data"), dict) else {}
+        content = str(
+            payload.get("content")
+            or payload.get("description")
+            or nested.get("content")
+            or nested.get("description")
+            or ""
+        ).strip()
+        raw_amount = (
+            payload.get("amount")
+            or payload.get("transferAmount")
+            or nested.get("amount")
+            or nested.get("transferAmount")
+            or "0"
+        )
         try:
             amount = Decimal(str(raw_amount))
         except Exception:
             amount = Decimal("0")
 
-        # Find matching transaction by transaction_ref inside content
+        # Find matching transaction by transaction_ref inside content (allow optional space/hyphen)
         import re
-        match = re.search(r"(IC\d+)", content, re.IGNORECASE)
+        match = re.search(r"IC[\s\-]?(\d+)", content, re.IGNORECASE)
         if not match:
             return {"success": False, "message": "No matching IC transfer content found"}
 
-        txn_ref = match.group(1).upper()
+        txn_ref = f"IC{match.group(1)}"
         tx = self.transaction_repo.get_by_gateway_ref(session, "xgate", txn_ref)
         if tx is None:
             return {"success": False, "message": f"Transaction {txn_ref} not found"}
@@ -439,11 +452,11 @@ class PaymentService:
                 amount = Decimal("0")
 
             xgate_id = str(tx.get("id", ""))
-            match = re.search(r"(IC\d+)", content, re.IGNORECASE)
+            match = re.search(r"IC[\s\-]?(\d+)", content, re.IGNORECASE)
             if not match:
                 continue
 
-            txn_ref = match.group(1).upper()
+            txn_ref = f"IC{match.group(1)}"
             pending_tx = self.transaction_repo.get_by_gateway_ref(session, "xgate", txn_ref)
             if pending_tx is not None:
                 matched_count += 1
@@ -453,13 +466,32 @@ class PaymentService:
                         session, pending_tx.transaction_id, status="success", paid_at=now,
                     )
                     sub_id = pending_tx.user_subscription_id
-                    plan = self.subscription_repo.get_plan_by_id(session, sub_id)
-                    days = 7 if (plan and plan.billing_cycle == "weekly") else 365 if (plan and plan.billing_cycle == "yearly") else 30
-                    end_date = now + timedelta(days=days)
+                    sub_row = self.subscription_repo.get_subscription_by_id(session, sub_id) if sub_id else None
+                    plan = self.subscription_repo.get_plan_by_id(session, sub_row.plan_id) if sub_row else None
+                    user_id = sub_row.user_id if sub_row else None
+                    is_addon = (plan.feature_limits.get("type") == "addon") if (plan and plan.feature_limits) else False
 
-                    self.subscription_repo.update_subscription(
-                        session, sub_id, status="active", start_date=now, end_date=end_date,
-                    )
+                    if is_addon and user_id:
+                        addon_type = plan.feature_limits.get("addon_type", "voice")
+                        addon_amount = (
+                            plan.feature_limits.get("voice_minutes", 0)
+                            if addon_type == "voice"
+                            else plan.feature_limits.get("cv_generations", 0)
+                        )
+                        self.subscription_repo.add_addon_balance(session, user_id, addon_type, addon_amount)
+                    else:
+                        cycle = plan.billing_cycle if plan else ""
+                        days = 7 if cycle == "weekly" else 365 if cycle == "yearly" else 30
+                        end_date = now + timedelta(days=days)
+                        if sub_id:
+                            self.subscription_repo.update_subscription(
+                                session, sub_id, status="active", start_date=now, end_date=end_date,
+                            )
+                        if user_id:
+                            limits = plan.feature_limits if plan else {}
+                            v_mins = limits.get("voice_minutes", 300 if cycle == "monthly" else 60 if cycle == "weekly" else 4000)
+                            c_gens = limits.get("cv_generations", 15 if cycle == "monthly" else 3 if cycle == "weekly" else 200)
+                            self.subscription_repo.update_plan_balance(session, user_id, v_mins, c_gens)
                     if self.audit_service:
                         self.audit_service.record(
                             session,
