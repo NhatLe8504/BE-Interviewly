@@ -190,7 +190,7 @@ DEFAULT_GROQ_MODEL = "qwen/qwen3.8-27b"
 DEFAULT_GROQ_BASE_URL = "https://api.groq.com/openai/v1"
 
 # xGate Payment Gateway Config
-DEFAULT_XGATE_API_KEY = "xgate_86c34581a1efc75cf97ab04f51eae3845030"
+DEFAULT_XGATE_API_KEY = ""
 DEFAULT_XGATE_API_URL = "https://api.xgate.vn/api/v1/transactions"
 DEFAULT_XGATE_RECEIVER_BANK = "mb"
 DEFAULT_XGATE_RECEIVER_ACCOUNT = "9394441571"
