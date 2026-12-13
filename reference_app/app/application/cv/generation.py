@@ -180,7 +180,7 @@ def _generate_questions(cv_service: object, job: CvGenerationJob, user: User) ->
             }, ensure_ascii=False)},
         ],
         json_format=True,
-        max_tokens=1800,
+        max_tokens=2400,
     )
     parsed = _extract_json_block(response)
     if not isinstance(parsed, dict):
@@ -234,7 +234,7 @@ def _generate_document(cv_service: object, job: CvGenerationJob, user: User) -> 
             }, ensure_ascii=False)},
         ],
         json_format=True,
-        max_tokens=3500,
+        max_tokens=4096,
     )
     parsed = _extract_json_block(response)
     if not isinstance(parsed, dict) or not isinstance(parsed.get("summary"), str):

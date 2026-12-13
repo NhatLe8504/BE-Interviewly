@@ -91,7 +91,7 @@ def enforce_cv_slot_limit(session: Session, user: User) -> None:
 def _extract_json_block(text: str) -> dict[str, Any]:
     if not text:
         return {}
-    clean = text.strip()
+    clean = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL).strip()
     try:
         return json.loads(clean)
     except Exception:

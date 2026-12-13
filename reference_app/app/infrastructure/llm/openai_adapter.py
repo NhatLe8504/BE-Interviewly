@@ -254,19 +254,26 @@ class OpenAILLMAdapter(LLMInterviewerPort, RubricEvaluatorPort, LLMVoiceStreamPo
         self, messages: list[dict[str, str]], response_format: dict | None = None,
         max_tokens: int = 1200,
     ) -> str:
+        import logging
+
+        logger = logging.getLogger(__name__)
         last_exc: Exception | None = None
         for api_key, model, base_url in self._provider_candidates():
+            resolved_model = self._resolved_model(api_key, model)
+            is_deepseek = "deepseek.com" in base_url
             headers = {
                 "Authorization": f"Bearer {api_key}",
                 "Content-Type": "application/json",
                 "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
             }
-            payload = {
-                "model": self._resolved_model(api_key, model),
+            payload: dict = {
+                "model": resolved_model,
                 "messages": messages,
                 "temperature": 0.1,
                 "max_tokens": max_tokens,
             }
+            if is_deepseek:
+                payload["thinking"] = {"type": "disabled"}
             if response_format:
                 payload["response_format"] = response_format
 
@@ -286,8 +293,13 @@ class OpenAILLMAdapter(LLMInterviewerPort, RubricEvaluatorPort, LLMVoiceStreamPo
                         )
                     resp.raise_for_status()
                     data = resp.json()
-                    return data["choices"][0]["message"]["content"].strip()
+                    content = (data["choices"][0]["message"].get("content") or "").strip()
+                    content = re.sub(r"<think>.*?</think>", "", content, flags=re.DOTALL).strip()
+                    if not content:
+                        raise ValueError(f"Empty content from LLM provider {base_url} ({resolved_model})")
+                    return content
             except Exception as exc:
+                logger.warning("LLM provider %s (%s) failed, trying fallback: %s", base_url, resolved_model, exc)
                 last_exc = exc
                 continue
         if last_exc is not None:
