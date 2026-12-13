@@ -9,7 +9,7 @@ logger = logging.getLogger(__name__)
 _COMPLETE = {"completed_covered", "completed_unresolved", "skipped_with_reason"}
 
 
-def score_pending_groups(session_factory, session_id: int, judge) -> int:
+def score_pending_groups(session_factory, session_id: int, judge, fallback_judge=None) -> int:
     from ...infrastructure.persistence.models.session import InterviewSession, InterviewTurn
     from ...infrastructure.persistence.models.session_plan import InterviewFlowState, InterviewQuestionGroupScore
     from ...infrastructure.persistence.models.enums import SessionStatus
@@ -40,14 +40,27 @@ def score_pending_groups(session_factory, session_id: int, judge) -> int:
                         {"role": "candidate", "text": turn.transcribed_text},
                     ])
             if dialogue:
-                try:
-                    judgment = judge.judge(item, dialogue, getattr(interview.language, "value", "vi"))
-                except Exception:
-                    logger.exception("JEV group scoring failed for session %s question %s", session_id, key)
+                judgment = None
+                lang = getattr(interview.language, "value", "vi") if interview else "vi"
+                if judge is not None:
+                    try:
+                        judgment = judge.judge(item, dialogue, lang)
+                    except Exception:
+                        logger.exception("JEV group scoring failed for session %s question %s", session_id, key)
+                if judgment is None and fallback_judge is not None:
+                    try:
+                        judgment = fallback_judge.judge(item, dialogue, lang)
+                        logger.warning("Used fallback LLM group judge for session %s question %s", session_id, key)
+                    except Exception:
+                        logger.exception("Fallback LLM group scoring failed for session %s question %s", session_id, key)
+                if judgment is None:
                     continue
                 values = (judgment.score, judgment.clarity, judgment.structure, judgment.evidence, judgment.feedback)
             elif not item.get("answers") and item["status"] == "skipped_with_reason":
                 values = (0.0, 0.0, 0.0, 0.0, "not_asked")
+            elif interview and interview.status == SessionStatus.completed:
+                logger.info("No persisted dialogue for completed session %s question %s; scoring 0 (empty_or_rude)", session_id, key)
+                values = (0.0, 0.0, 0.0, 0.0, "empty_or_rude")
             else:
                 logger.warning("No persisted dialogue for session %s question %s; leaving score pending", session_id, key)
                 continue

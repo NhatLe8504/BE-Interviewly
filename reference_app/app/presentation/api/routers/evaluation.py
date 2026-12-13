@@ -99,9 +99,10 @@ def retry_missing_evaluations(
     flow = session.get(InterviewFlowState, session_id)
     if flow and flow.snapshot.get("scoring_version") == 2:
         from ....application.voice.group_evaluation import score_pending_groups
-        from ....infrastructure.llm.jev_group_adapter import JevGroupJudge
+        from ....infrastructure.llm.jev_group_adapter import JevGroupJudge, LLMGroupJudgeFallback
         judge = JevGroupJudge(container.settings.jev_api_key, container.settings.jev_api_url, container.settings.jev_model)
-        retried = score_pending_groups(container.session_factory, session_id, judge)
+        fallback = LLMGroupJudgeFallback(container.llm_voice_adapter)
+        retried = score_pending_groups(container.session_factory, session_id, judge, fallback_judge=fallback)
         session.expire_all()
         return {"retried_turns": retried}
     if session.bind.dialect.name == "postgresql":

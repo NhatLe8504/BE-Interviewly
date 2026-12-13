@@ -73,10 +73,12 @@ class VoiceInterviewOrchestrator:
         user_id: int | None = None,
         turn_judge: InterviewTurnJudge | None = None,
         group_judge: Any = None,
+        fallback_group_judge: Any = None,
     ) -> None:
         self.user_id = user_id
         self.turn_judge = turn_judge
         self.group_judge = group_judge
+        self.fallback_group_judge = fallback_group_judge
         self.flow: dict[str, Any] | None = None
         self._judgment_task: asyncio.Task | None = None
         self._adaptive_probe_target: str | None = None
@@ -2036,9 +2038,12 @@ class VoiceInterviewOrchestrator:
                     if self._group_score_tasks:
                         await asyncio.gather(*list(self._group_score_tasks), return_exceptions=True)
                     persisted = await asyncio.to_thread(self._persist_session_completion)
-                    if persisted and self.flow and self.flow.get("scoring_version") == 2 and self.group_judge:
+                    if persisted and self.flow and self.flow.get("scoring_version") == 2 and (self.group_judge or self.fallback_group_judge):
                         from .group_evaluation import score_pending_groups
-                        await asyncio.to_thread(score_pending_groups, self.session_factory, self.session_id, self.group_judge)
+                        await asyncio.to_thread(
+                            score_pending_groups, self.session_factory, self.session_id,
+                            self.group_judge, self.fallback_group_judge,
+                        )
                     if persisted:
                         await self.set_state(VoiceSessionState.COMPLETED)
                         self._schedule_session_tracking_sync()
@@ -2567,11 +2572,12 @@ class VoiceInterviewOrchestrator:
             db.close()
 
     def _schedule_group_scoring(self) -> None:
-        if not self.flow or self.flow.get("scoring_version") != 2 or not self.session_factory or not self.group_judge:
+        if not self.flow or self.flow.get("scoring_version") != 2 or not self.session_factory or not (self.group_judge or self.fallback_group_judge):
             return
         from .group_evaluation import score_pending_groups
         task = asyncio.create_task(asyncio.to_thread(
-            score_pending_groups, self.session_factory, self.session_id, self.group_judge,
+            score_pending_groups, self.session_factory, self.session_id,
+            self.group_judge, self.fallback_group_judge,
         ))
         self._group_score_tasks.add(task)
         task.add_done_callback(self._group_score_tasks.discard)
@@ -2750,9 +2756,12 @@ class VoiceInterviewOrchestrator:
         if self._group_score_tasks:
             await asyncio.gather(*list(self._group_score_tasks), return_exceptions=True)
         persisted = await asyncio.to_thread(self._persist_session_completion)
-        if persisted and self.flow and self.flow.get("scoring_version") == 2 and self.group_judge:
+        if persisted and self.flow and self.flow.get("scoring_version") == 2 and (self.group_judge or self.fallback_group_judge):
             from .group_evaluation import score_pending_groups
-            await asyncio.to_thread(score_pending_groups, self.session_factory, self.session_id, self.group_judge)
+            await asyncio.to_thread(
+                score_pending_groups, self.session_factory, self.session_id,
+                self.group_judge, self.fallback_group_judge,
+            )
         if not persisted:
             if self.connection.is_open():
                 await self.connection.send_event({

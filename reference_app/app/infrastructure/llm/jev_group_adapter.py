@@ -1,9 +1,15 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import json
+import logging
 import math
+import re
+from typing import Any
 
 from .jev_adapter import JevSystemOneAdapter
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -15,18 +21,19 @@ class GroupJudgment:
     feedback: str
 
 
+# JEV API limits score criteria to at most 10 items (0..9), scaled to 0..10 internally.
+_MAX_RAW_SCORE = 9.0
 _CRITERIA = [
     "0: No meaningful response or evidence.",
-    "1: Minimal relevant content.",
-    "2: Partial understanding with major gaps.",
+    "1: Minimal relevant content with major gaps.",
+    "2: Partial understanding with significant gaps.",
     "3: Basic understanding with weak explanation.",
     "4: Some relevant reasoning, limited support.",
     "5: Reasonable answer with partial evidence.",
-    "6: Sound reasoning and useful evidence.",
+    "6: Sound reasoning and useful concrete evidence.",
     "7: Clear, relevant, well-supported answer.",
     "8: Strong answer with concrete evidence and trade-offs.",
-    "9: Excellent, verified reasoning and outcomes.",
-    "10: Exceptional depth and independently justified evidence.",
+    "9: Exceptional depth and independently justified evidence.",
 ]
 
 
@@ -74,24 +81,79 @@ class JevGroupJudge:
             if not isinstance(answer, dict) or answer.get("type") != "score":
                 raise ValueError(f"Invalid JEV {key} score")
             value = answer.get("score")
-            confidence = answer.get("confidence")
-            if (isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value)
-                    or not 0 <= value <= 10 or isinstance(confidence, bool)
-                    or not isinstance(confidence, (int, float)) or not math.isfinite(confidence)
-                    or confidence < 0.6):
-                raise ValueError(f"Unreliable JEV {key} score")
-            return float(value)
+            if (isinstance(value, bool) or not isinstance(value, (int, float))
+                    or not math.isfinite(value) or not 0 <= value <= _MAX_RAW_SCORE):
+                raise ValueError(f"Invalid JEV {key} score value: {value}")
+            return round(min(max(float(value), 0.0), _MAX_RAW_SCORE) * 10.0 / _MAX_RAW_SCORE, 2)
 
         quality, clarity, structure, evidence = (score(key) for key in ("quality", "clarity", "structure", "evidence"))
         kind = answers.get("response_kind")
-        if (not isinstance(kind, dict) or kind.get("type") != "choice"
-                or kind.get("choice") not in ("substantive", "polite_decline", "empty_or_rude")
-                or not isinstance(kind.get("confidence"), (int, float))
-                or kind["confidence"] < 0.6):
-            raise ValueError("Unreliable JEV response classification")
-        if kind["choice"] == "polite_decline":
+        choice = "substantive"
+        if (isinstance(kind, dict) and kind.get("type") == "choice"
+                and kind.get("choice") in ("substantive", "polite_decline", "empty_or_rude")):
+            conf = kind.get("confidence")
+            if isinstance(conf, (int, float)) and not isinstance(conf, bool) and conf >= 0.4:
+                choice = kind["choice"]
+        if choice == "polite_decline":
             quality = min(quality, 2.0)
             clarity, structure, evidence = 0.0, 0.0, 0.0
-        elif kind["choice"] == "empty_or_rude":
+        elif choice == "empty_or_rude":
             quality = clarity = structure = evidence = 0.0
-        return GroupJudgment(quality, clarity, structure, evidence, kind["choice"])
+        return GroupJudgment(quality, clarity, structure, evidence, choice)
+
+
+class LLMGroupJudgeFallback:
+    """Fallback group scorer using OpenAILLMAdapter (DeepSeek primary -> Groq fallback) when JEV fails."""
+
+    def __init__(self, llm: Any) -> None:
+        self.llm = llm
+
+    def judge(self, item: dict, dialogue: list[dict[str, str]], language: str = "vi") -> GroupJudgment:
+        if self.llm is None or not hasattr(self.llm, "_chat_completion"):
+            raise RuntimeError("Fallback LLM is unavailable")
+        system_prompt = (
+            "You are an objective technical interview evaluator. "
+            "Evaluate the candidate's full answer group for the root question and return ONLY a JSON object with keys: "
+            "score (0-10 float), clarity (0-10 float), structure (0-10 float), evidence (0-10 float), "
+            "response_kind ('substantive' | 'polite_decline' | 'empty_or_rude'). "
+            "Be fair and accurate. Give 0 for empty/non-answers."
+        )
+        user_prompt = json.dumps({
+            "root_question": item.get("question", ""),
+            "expected_signals": item.get("signals", []),
+            "dialogue": dialogue,
+            "language": language,
+        }, ensure_ascii=False)
+        raw = self.llm._chat_completion(
+            [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+            response_format={"type": "json_object"},
+            max_tokens=400,
+        )
+        clean = re.sub(r"<think>.*?</think>", "", raw or "", flags=re.DOTALL).strip()
+        m = re.search(r"(\{.*\})", clean, re.DOTALL)
+        parsed = json.loads(m.group(1) if m else clean)
+        if not isinstance(parsed, dict):
+            raise ValueError("Invalid JSON from fallback LLM judge")
+
+        def _clamp(val: Any) -> float:
+            num = float(val)
+            if not math.isfinite(num):
+                raise ValueError("Non-finite score from fallback LLM")
+            return round(min(max(num, 0.0), 10.0), 2)
+
+        quality = _clamp(parsed.get("score", 0.0))
+        clarity = _clamp(parsed.get("clarity", quality))
+        structure = _clamp(parsed.get("structure", quality))
+        evidence = _clamp(parsed.get("evidence", quality))
+        choice = parsed.get("response_kind", "substantive")
+        if choice not in ("substantive", "polite_decline", "empty_or_rude"):
+            choice = "substantive"
+        if choice == "polite_decline":
+            quality = min(quality, 2.0)
+            clarity = structure = evidence = 0.0
+        elif choice == "empty_or_rude":
+            quality = clarity = structure = evidence = 0.0
+        return GroupJudgment(quality, clarity, structure, evidence, choice)

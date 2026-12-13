@@ -19,7 +19,7 @@ from ....application.voice.entitlement import check_user_voice_entitlement
 from ....application.container import ServiceContainer
 from ....application.voice.orchestrator import VoiceInterviewOrchestrator
 from ....infrastructure.llm.jev_turn_adapter import JevInterviewTurnJudge
-from ....infrastructure.llm.jev_group_adapter import JevGroupJudge
+from ....infrastructure.llm.jev_group_adapter import JevGroupJudge, LLMGroupJudgeFallback
 from ....application.voice.ports import VoiceConnectionPort
 
 router = APIRouter(tags=["voice"])
@@ -246,6 +246,7 @@ async def handle_voice_websocket_session(
             api_url=container.settings.jev_api_url,
             model=container.settings.jev_model,
         ),
+        fallback_group_judge=LLMGroupJudgeFallback(container.llm_voice_adapter),
     )
 
     try:
